@@ -1,0 +1,743 @@
+package server
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os/exec"
+	"strconv"
+	"strings"
+
+	"multicast-relay/internal/config"
+	"multicast-relay/internal/multicast"
+	"multicast-relay/internal/refresh"
+	"multicast-relay/internal/stream"
+)
+
+//go:embed web/*
+var webAssets embed.FS
+
+// Server wraps the HTTP server and stream manager.
+type Server struct {
+	http      *http.Server
+	cfg       *config.Config
+	manager   *stream.Manager
+	refresher *refresh.Refresher
+}
+
+// New creates a new HTTP server with all routes configured.
+func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresher) (*Server, error) {
+	s := &Server{
+		cfg:       cfg,
+		manager:   manager,
+		refresher: refresher,
+	}
+
+	mux := http.NewServeMux()
+
+	// Static web player assets
+	webFS, err := fs.Sub(webAssets, "web")
+	if err != nil {
+		return nil, fmt.Errorf("embed web assets: %w", err)
+	}
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.Handle("/", http.FileServer(http.FS(webFS)))
+
+	// udpxy-style stream URLs
+	mux.HandleFunc("/udp/", func(w http.ResponseWriter, r *http.Request) {
+		s.handleStreamURL(w, r, "udp")
+	})
+	mux.HandleFunc("/rtp/", func(w http.ResponseWriter, r *http.Request) {
+		s.handleStreamURL(w, r, "rtp")
+	})
+
+	// Raw MPEG-TS streaming for mpegts.js
+	mux.HandleFunc("/ts/", s.handleRawTS)
+
+	// FFmpeg-cleaned stream for Jellyfin
+	mux.HandleFunc("/ffmpeg/", s.handleFFmpegRemux)
+
+	// WebSocket for MSE push
+	mux.HandleFunc("/ws/", s.handleWebSocket)
+
+	// HLS segment serving
+	mux.HandleFunc("/hls/", s.handleHLS)
+
+	// M3U playlist and XMLTV EPG
+	mux.HandleFunc("/playlist.m3u", s.handleM3U)
+	mux.HandleFunc("/playlist-jellyfin.m3u", s.handleJellyfinM3U)
+	mux.HandleFunc("/playlist-jellyfin-remux.m3u", s.handleJellyfinRemuxM3U)
+	mux.HandleFunc("/epg.xml", s.handleEPG)
+
+	// API endpoints
+	mux.HandleFunc("/api/streams", s.handleAPIStreams)
+	mux.HandleFunc("/api/stats", s.handleAPIStats)
+	mux.HandleFunc("/api/clients", s.handleAPIClients)
+	mux.HandleFunc("/api/clients/kick", s.handleAPIKickClient)
+	mux.HandleFunc("/api/refresh", s.handleAPIRefresh)
+	mux.HandleFunc("/api/refresh/status", s.handleAPIRefreshStatus)
+
+	s.http = &http.Server{
+		Addr:    cfg.HTTPListen,
+		Handler: withCORS(withLogging(mux)),
+	}
+
+	return s, nil
+}
+
+// ListenAndServe starts the HTTP server.
+func (s *Server) ListenAndServe() error {
+	log.Printf("HTTP server listening on %s", s.cfg.HTTPListen)
+	return s.http.ListenAndServe()
+}
+
+// Shutdown gracefully stops the server.
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.http.Shutdown(ctx)
+}
+
+// handleStreamURL handles /udp/<addr>:<port> and /rtp/<addr>:<port> requests.
+func (s *Server) handleStreamURL(w http.ResponseWriter, r *http.Request, proto string) {
+	// Parse URL path: /udp/239.1.1.1:5000 or /rtp/239.1.1.1:5000
+	path := strings.TrimPrefix(r.URL.Path, "/"+proto+"/")
+	if path == "" {
+		http.Error(w, "missing multicast address", http.StatusBadRequest)
+		return
+	}
+
+	host, portStr, err := net.SplitHostPort(path)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid address: %v", err), http.StatusBadRequest)
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		http.Error(w, "invalid port", http.StatusBadRequest)
+		return
+	}
+
+	// Check Accept header to determine response type
+	accept := r.Header.Get("Accept")
+	forceHLS := r.URL.Query().Get("mode") == "hls"
+	isBrowser := strings.Contains(accept, "text/html")
+	isVLC := strings.Contains(r.UserAgent(), "VLC") || strings.Contains(r.UserAgent(), "Lavf")
+
+	if forceHLS {
+		hlsURL := fmt.Sprintf("/hls/%s/%s:%d/index.m3u8", proto, host, port)
+		http.Redirect(w, r, hlsURL, http.StatusFound)
+		return
+	}
+
+	if !isBrowser && (isVLC || accept == "" || strings.Contains(accept, "*/*")) {
+		tsURL := fmt.Sprintf("/ts/%s/%s:%d", proto, host, port)
+		http.Redirect(w, r, tsURL, http.StatusFound)
+		return
+	}
+
+	// Serve the player page (it will connect via WebSocket automatically)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	playerHTML, err := webAssets.ReadFile("web/index.html")
+	if err != nil {
+		http.Error(w, "player page not found", http.StatusNotFound)
+		return
+	}
+	w.Write(playerHTML)
+}
+
+// handleRawTS streams multicast MPEG-TS bytes directly over HTTP.
+func (s *Server) handleRawTS(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/ts/")
+	parts := strings.SplitN(path, "/", 2)
+	if len(parts) < 2 {
+		http.Error(w, "invalid path, expected /ts/<proto>/<addr>:<port>", http.StatusBadRequest)
+		return
+	}
+
+	proto := parts[0]
+	if proto != "udp" && proto != "rtp" {
+		http.Error(w, "invalid protocol, expected udp or rtp", http.StatusBadRequest)
+		return
+	}
+
+	host, portStr, err := net.SplitHostPort(parts[1])
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid address: %v", err), http.StatusBadRequest)
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		http.Error(w, "invalid port", http.StatusBadRequest)
+		return
+	}
+
+	reader, err := multicast.NewReader(host, port, s.cfg.MulticastInterface, s.cfg.SocketBufferSize)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("create reader: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer reader.Close()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		<-ctx.Done()
+		reader.Close()
+	}()
+	clientID, ok := s.manager.RegisterRawHTTPClient(stream.RawHTTPClientInfo{
+		Proto:      proto,
+		Addr:       host,
+		Port:       port,
+		RemoteAddr: r.RemoteAddr,
+		UserAgent:  r.UserAgent(),
+		Endpoint:   "/ts",
+	}, cancel)
+	if !ok {
+		http.Error(w, "too many clients", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.manager.UnregisterRawHTTPClient(clientID)
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "video/mp2t")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	var tsBuf []byte
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		data, err := reader.ReadPacket()
+		if err != nil {
+			log.Printf("raw ts %s:%s:%d: read error: %v", proto, host, port, err)
+			return
+		}
+		tsBuf = append(tsBuf, data...)
+
+		packets, rest := splitTSPackets(tsBuf)
+		tsBuf = rest
+		if len(packets) == 0 {
+			continue
+		}
+		n, err := w.Write(packets)
+		if err != nil {
+			return
+		}
+		s.manager.AddRawHTTPClientBytes(clientID, n)
+		flusher.Flush()
+	}
+}
+
+func splitTSPackets(data []byte) ([]byte, []byte) {
+	idx := -1
+	for i := 0; i < len(data); i++ {
+		if data[i] == 0x47 {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		if len(data) > 187 {
+			return nil, data[len(data)-187:]
+		}
+		return nil, data
+	}
+
+	data = data[idx:]
+	packetLen := len(data) / 188 * 188
+	for packetLen > 0 && !validTSPackets(data[:packetLen]) {
+		data = data[1:]
+		idx = -1
+		for i := 0; i < len(data); i++ {
+			if data[i] == 0x47 {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			if len(data) > 187 {
+				return nil, data[len(data)-187:]
+			}
+			return nil, data
+		}
+		data = data[idx:]
+		packetLen = len(data) / 188 * 188
+	}
+
+	return data[:packetLen], data[packetLen:]
+}
+
+func validTSPackets(data []byte) bool {
+	if len(data)%188 != 0 {
+		return false
+	}
+	for i := 0; i < len(data); i += 188 {
+		if !validTSPacket(data[i : i+188]) {
+			return false
+		}
+	}
+	return true
+}
+
+func validTSPacket(packet []byte) bool {
+	if len(packet) != 188 || packet[0] != 0x47 {
+		return false
+	}
+	adaptationFieldControl := (packet[3] >> 4) & 0x03
+	if adaptationFieldControl == 0 {
+		return false
+	}
+	if adaptationFieldControl == 2 || adaptationFieldControl == 3 {
+		adaptationFieldLength := int(packet[4])
+		if adaptationFieldLength > 183 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/ffmpeg/")
+	parts := strings.SplitN(path, "/", 2)
+	if len(parts) < 2 {
+		http.Error(w, "invalid path, expected /ffmpeg/<proto>/<addr>:<port>", http.StatusBadRequest)
+		return
+	}
+
+	proto := parts[0]
+	if proto != "udp" && proto != "rtp" {
+		http.Error(w, "invalid protocol, expected udp or rtp", http.StatusBadRequest)
+		return
+	}
+
+	host, portStr, err := net.SplitHostPort(parts[1])
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid address: %v", err), http.StatusBadRequest)
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		http.Error(w, "invalid port", http.StatusBadRequest)
+		return
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	clientID, ok := s.manager.RegisterRawHTTPClient(stream.RawHTTPClientInfo{
+		Proto:      proto,
+		Addr:       host,
+		Port:       port,
+		RemoteAddr: r.RemoteAddr,
+		UserAgent:  r.UserAgent(),
+		Endpoint:   "/ffmpeg",
+	}, cancel)
+	if !ok {
+		http.Error(w, "too many clients", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.manager.UnregisterRawHTTPClient(clientID)
+
+	inputURL := fmt.Sprintf("http://127.0.0.1%s/ts/%s/%s:%d", localListenPort(s.cfg.HTTPListen), proto, host, port)
+	cmd := exec.CommandContext(ctx, s.cfg.FFmpegPath,
+		"-hide_banner",
+		"-loglevel", "error",
+		"-analyzeduration", "1000000",
+		"-probesize", "1000000",
+		"-i", inputURL,
+		"-map", "0:v",
+		"-map", "0:a:0?",
+		"-c:v", "copy",
+		"-c:a", "aac",
+		"-b:a", "192k",
+		"-ac", "2",
+		"-c:s", "copy",
+		"-f", "mpegts",
+		"-fflags", "+genpts",
+		"-movflags", "+faststart",
+		"-copyts",
+		"pipe:1",
+	)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		http.Error(w, fmt.Sprintf("ffmpeg stdout: %v", err), http.StatusInternalServerError)
+		return
+	}
+	cmd.Stderr = log.Writer()
+	if err := cmd.Start(); err != nil {
+		http.Error(w, fmt.Sprintf("start ffmpeg: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "video/mp2t")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := stdout.Read(buf)
+		if n > 0 {
+			n, writeErr := w.Write(buf[:n])
+			if writeErr != nil {
+				return
+			}
+			s.manager.AddRawHTTPClientBytes(clientID, n)
+			flusher.Flush()
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func localListenPort(listen string) string {
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil || port == "" {
+		return ":8088"
+	}
+	return ":" + port
+}
+
+// handleWebSocket handles WebSocket upgrade for MSE push.
+func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	// Parse URL path: /ws/udp/239.1.1.1:5000 or /ws/rtp/239.1.1.1:5000
+	path := strings.TrimPrefix(r.URL.Path, "/ws/")
+	parts := strings.SplitN(path, "/", 2)
+	if len(parts) < 2 {
+		http.Error(w, "invalid path, expected /ws/<proto>/<addr>:<port>", http.StatusBadRequest)
+		return
+	}
+
+	proto := parts[0]
+	if proto != "udp" && proto != "rtp" {
+		http.Error(w, "invalid protocol, expected udp or rtp", http.StatusBadRequest)
+		return
+	}
+
+	host, portStr, err := net.SplitHostPort(parts[1])
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid address: %v", err), http.StatusBadRequest)
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		http.Error(w, "invalid port", http.StatusBadRequest)
+		return
+	}
+
+	handleWS(w, r, s.manager, s.cfg, proto, host, port)
+}
+
+// handleHLS serves LL-HLS playlist and segment files.
+func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
+	// Parse URL: /hls/udp/239.1.1.1:5000/index.m3u8 or /hls/udp/239.1.1.1:5000/seg0_0.cmfv
+	path := strings.TrimPrefix(r.URL.Path, "/hls/")
+	parts := strings.SplitN(path, "/", 2)
+	if len(parts) < 2 {
+		http.Error(w, "invalid path", http.StatusBadRequest)
+		return
+	}
+
+	proto := parts[0]
+	addrPart := parts[1]
+
+	// addrPart could be "239.1.1.1:5000/index.m3u8" or "239.1.1.1:5000/seg0_0.cmfv"
+	idx := strings.Index(addrPart, "/")
+	var hostPort, file string
+	if idx >= 0 {
+		hostPort = addrPart[:idx]
+		file = addrPart[idx+1:]
+	} else {
+		hostPort = addrPart
+	}
+
+	host, portStr, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid address: %v", err), http.StatusBadRequest)
+		return
+	}
+	port, _ := strconv.Atoi(portStr)
+
+	// Get or create the stream
+	st, err := s.manager.GetOrCreate(proto, host, port, s.cfg.MulticastInterface)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("stream error: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Check for blocking reload parameters (LL-HLS)
+	_ = r.URL.Query().Get("_HLS_msn")
+	_ = r.URL.Query().Get("_HLS_part")
+
+	if file == "" || file == "index.m3u8" {
+		// Serve playlist (block if needed for LL-HLS)
+		hls := st.HLSMuxer()
+		if hls == nil {
+			http.Error(w, "HLS not available", http.StatusServiceUnavailable)
+			return
+		}
+
+		playlist := hls.Playlist()
+		if playlist == nil {
+			// Wait briefly for first fragment
+			select {
+			case <-hls.NotifyCh():
+				playlist = hls.Playlist()
+			case <-r.Context().Done():
+				return
+			}
+		}
+
+		if playlist == nil {
+			http.Error(w, "no data yet", http.StatusServiceUnavailable)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Write(playlist)
+		return
+	}
+
+	// Serve segment file
+	hls := st.HLSMuxer()
+	if hls == nil {
+		http.Error(w, "HLS not available", http.StatusServiceUnavailable)
+		return
+	}
+
+	segmentPath := hls.Dir() + "/" + file
+	http.ServeFile(w, r, segmentPath)
+}
+
+// handleM3U generates an M3U playlist from configured channel mappings.
+func (s *Server) handleM3U(w http.ResponseWriter, r *http.Request) {
+	s.writeM3U(w, r, "")
+}
+
+// handleJellyfinM3U generates an M3U playlist with direct TS URLs for Jellyfin.
+func (s *Server) handleJellyfinM3U(w http.ResponseWriter, r *http.Request) {
+	s.writeM3U(w, r, "/ts")
+}
+
+// handleJellyfinRemuxM3U generates an M3U playlist with FFmpeg-remuxed URLs for Jellyfin.
+func (s *Server) handleJellyfinRemuxM3U(w http.ResponseWriter, r *http.Request) {
+	s.writeM3U(w, r, "/ffmpeg")
+}
+
+func (s *Server) writeM3U(w http.ResponseWriter, r *http.Request, pathPrefix string) {
+	w.Header().Set("Content-Type", "audio/x-mpegurl")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	w.Write([]byte("#EXTM3U\n"))
+
+	host := r.Host
+
+	channels := s.cfg.Channels
+	if s.cfg.PlaylistJSON != "" {
+		loaded, err := config.LoadPlaylistJSON(s.cfg.PlaylistJSON)
+		if err != nil {
+			log.Printf("load playlist_json %s: %v", s.cfg.PlaylistJSON, err)
+		} else {
+			channels = loaded
+		}
+	}
+
+	for _, ch := range channels {
+		proto, addr, port, err := config.ParseStreamURL(ch.URL)
+		if err != nil {
+			continue
+		}
+
+		extInf := fmt.Sprintf("#EXTINF:-1")
+		if ch.ID != "" {
+			extInf += fmt.Sprintf(" tvg-id=\"%s\"", ch.ID)
+		}
+		if ch.Name != "" {
+			extInf += fmt.Sprintf(" tvg-name=\"%s\"", ch.Name)
+		}
+		if ch.Logo != "" {
+			extInf += fmt.Sprintf(" tvg-logo=\"%s\"", ch.Logo)
+		}
+		extInf += fmt.Sprintf(" group-title=\"IPTV\",%s", ch.Name)
+
+		url := fmt.Sprintf("http://%s%s/%s/%s:%s", host, pathPrefix, proto, addr, port)
+		if ch.ID != "" {
+			url += fmt.Sprintf("?channelId=%s", ch.ID)
+		}
+
+		w.Write([]byte(extInf + "\n"))
+		w.Write([]byte(url + "\n"))
+	}
+}
+
+// handleEPG generates an XMLTV guide from external EPG JSON files.
+func (s *Server) handleEPG(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.PlaylistJSON == "" {
+		http.Error(w, "playlist_json is not configured", http.StatusServiceUnavailable)
+		return
+	}
+	xmltv, err := config.BuildXMLTV(s.cfg.PlaylistJSON, s.cfg.EPGDir)
+	if err != nil {
+		log.Printf("build epg xml: %v", err)
+		http.Error(w, "EPG not available", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Write(xmltv)
+}
+
+// handleAPIStreams returns active stream information as JSON.
+func (s *Server) handleAPIStreams(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	streams := s.manager.ActiveStreams()
+	json.NewEncoder(w).Encode(streams)
+}
+
+// handleAPIClients returns raw HTTP streaming clients as JSON.
+func (s *Server) handleAPIClients(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	json.NewEncoder(w).Encode(s.manager.RawHTTPClients())
+}
+
+// handleAPIKickClient disconnects one raw HTTP streaming client.
+func (s *Server) handleAPIKickClient(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+			id = req.ID
+		}
+	}
+	if id == "" {
+		http.Error(w, "missing client id", http.StatusBadRequest)
+		return
+	}
+	if !s.manager.KickRawHTTPClient(id) {
+		http.Error(w, "client not found", http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAPIRefreshStatus returns playlist/EPG refresh status.
+func (s *Server) handleAPIRefreshStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	json.NewEncoder(w).Encode(s.refresher.Status())
+}
+
+// handleAPIRefresh starts one playlist/EPG refresh in the background.
+func (s *Server) handleAPIRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	go s.refresher.RunOnce(context.Background())
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// handleAPIStats returns global statistics.
+func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	streams := s.manager.ActiveStreams()
+
+	totalBytes := uint64(0)
+	totalClients := 0
+	for _, st := range streams {
+		totalBytes += st.BytesRead
+		totalClients += st.SubscriberCount
+	}
+
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"activeStreams":       len(streams),
+		"totalBytes":          totalBytes,
+		"totalClients":        totalClients,
+		"rawHTTPClients":      s.manager.RawHTTPClientCount(),
+		"maxClients":          s.cfg.MaxClients,
+		"maxClientsPerStream": s.cfg.MaxClientsPerStream,
+		"multicastInterface":  s.cfg.MulticastInterface,
+		"playlistJSON":        s.cfg.PlaylistJSON,
+		"epgDir":              s.cfg.EPGDir,
+		"listenAddr":          s.cfg.HTTPListen,
+		"rawFlushSize":        s.cfg.RawFlushSize,
+		"rawFlushIntervalMS":  s.cfg.RawFlushIntervalMS,
+	})
+}
+
+// withLogging logs each HTTP request.
+func withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.Printf("%s %s %s", r.Method, r.URL.Path, r.RemoteAddr)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// withCORS adds CORS headers for browser access.
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == "OPTIONS" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Ensure internal imports are used
+var _ = fmt.Sprintf

@@ -1,0 +1,20 @@
+# Build outputs
+/multicast-relay
+
+# Local Claude/session state
+/.claude/
+
+# Private carrier scripts with local IPTV credentials
+/getChannelsList.sh
+/getPlaybillsByChannelId.sh
+
+# Local IPTV samples and generated media
+/*.mp4
+/*.m3u8
+/*_epg.json
+/playlist.json
+
+# OS/editor noise
+.DS_Store
+*.swp
+*.tmp

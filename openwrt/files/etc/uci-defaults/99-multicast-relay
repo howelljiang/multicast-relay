@@ -1,0 +1,23 @@
+#!/bin/sh
+
+# Apply default UCI configuration on first boot
+[ -f /etc/config/multicast-relay ] || {
+    touch /etc/config/multicast-relay
+    uci set multicast-relay.main=enabled
+    uci set multicast-relay.main.http_listen='0.0.0.0:8088'
+    uci set multicast-relay.main.socket_buffer_size='4194304'
+    uci commit multicast-relay
+}
+
+# Add firewall rule to allow multicast traffic
+uci -q get firewall.multicast_relay_udp || {
+    uci set firewall.multicast_relay_udp=rule
+    uci set firewall.multicast_relay_udp.name='Allow-Multicast-Relay'
+    uci set firewall.multicast_relay_udp.src='lan'
+    uci set firewall.multicast_relay_udp.proto='udp'
+    uci set firewall.multicast_relay_udp.dest_port='8088'
+    uci set firewall.multicast_relay_udp.target='ACCEPT'
+    uci commit firewall
+}
+
+exit 0

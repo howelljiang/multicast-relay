@@ -1,0 +1,30 @@
+{
+  "admin/services/multicast_relay": {
+    "title": "IPTV Relay",
+    "order": 45,
+    "action": {
+      "type": "alias",
+      "path": "admin/services/multicast_relay/status"
+    },
+    "depends": {
+      "acl": [ "luci-app-multicast-relay" ],
+      "uci": { "multicast-relay": true }
+    }
+  },
+  "admin/services/multicast_relay/status": {
+    "title": "Status",
+    "order": 10,
+    "action": {
+      "type": "view",
+      "path": "multicast-relay/status"
+    }
+  },
+  "admin/services/multicast_relay/settings": {
+    "title": "Settings",
+    "order": 20,
+    "action": {
+      "type": "view",
+      "path": "multicast-relay/settings"
+    }
+  }
+}

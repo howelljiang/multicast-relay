@@ -1,0 +1,396 @@
+package config
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ChannelMapping represents an optional friendly name mapping for a multicast stream.
+type ChannelMapping struct {
+	ID   string
+	Name string
+	URL  string // "udp://239.1.1.1:5000" or "rtp://239.1.1.1:5000"
+	Logo string
+}
+
+// Config holds the service configuration.
+type Config struct {
+	Enabled              bool
+	HTTPListen           string
+	MulticastInterface   string
+	PlaylistJSON         string
+	EPGDir               string
+	SocketBufferSize     int
+	MaxClients           int
+	MaxClientsPerStream  int
+	FFmpegPath           string
+	RawFlushSize         int
+	RawFlushIntervalMS   int
+	RefreshEnabled       bool
+	RefreshIntervalHours int
+	ChannelsScript       string
+	EPGScript            string
+	RefreshOnStart       bool
+	Channels             []ChannelMapping
+}
+
+// DefaultConfig returns sensible defaults.
+func DefaultConfig() *Config {
+	return &Config{
+		Enabled:              true,
+		HTTPListen:           "0.0.0.0:8088",
+		EPGDir:               "/etc/multicast-relay",
+		SocketBufferSize:     4 * 1024 * 1024, // 4MB
+		MaxClients:           32,
+		MaxClientsPerStream:  8,
+		FFmpegPath:           "/usr/bin/ffmpeg",
+		RawFlushSize:         128 * 1024,
+		RawFlushIntervalMS:   100,
+		RefreshEnabled:       true,
+		RefreshIntervalHours: 24,
+		ChannelsScript:       "/usr/share/multicast-relay/getChannelsList.sh",
+		EPGScript:            "/usr/share/multicast-relay/getPlaybillsByChannelId.sh",
+	}
+}
+
+// Validate checks the configuration for errors.
+func (c *Config) Validate() error {
+	if c.HTTPListen == "" {
+		return fmt.Errorf("http_listen cannot be empty")
+	}
+	if _, _, err := net.SplitHostPort(c.HTTPListen); err != nil {
+		return fmt.Errorf("invalid http_listen %q: %w", c.HTTPListen, err)
+	}
+	if c.SocketBufferSize < 65536 {
+		return fmt.Errorf("socket_buffer_size too small (%d), minimum 65536", c.SocketBufferSize)
+	}
+	if c.MulticastInterface != "" {
+		if _, err := net.InterfaceByName(c.MulticastInterface); err != nil {
+			return fmt.Errorf("invalid multicast_interface %q: %w", c.MulticastInterface, err)
+		}
+	}
+	if c.MaxClients < 0 {
+		return fmt.Errorf("max_clients cannot be negative")
+	}
+	if c.MaxClientsPerStream < 0 {
+		return fmt.Errorf("max_clients_per_stream cannot be negative")
+	}
+	if c.RawFlushSize <= 0 {
+		return fmt.Errorf("raw_flush_size must be positive")
+	}
+	if c.RawFlushIntervalMS < 0 {
+		return fmt.Errorf("raw_flush_interval_ms cannot be negative")
+	}
+	if c.RefreshIntervalHours <= 0 {
+		return fmt.Errorf("refresh_interval_hours must be positive")
+	}
+	if c.RefreshEnabled {
+		if c.PlaylistJSON == "" {
+			return fmt.Errorf("playlist_json cannot be empty when refresh is enabled")
+		}
+		if c.EPGDir == "" {
+			return fmt.Errorf("epg_dir cannot be empty when refresh is enabled")
+		}
+		if c.ChannelsScript == "" {
+			return fmt.Errorf("channels_script cannot be empty when refresh is enabled")
+		}
+		if c.EPGScript == "" {
+			return fmt.Errorf("epg_script cannot be empty when refresh is enabled")
+		}
+	}
+
+	for i, ch := range c.Channels {
+		if ch.Name == "" {
+			return fmt.Errorf("channel[%d]: name is required", i)
+		}
+		if ch.URL == "" {
+			return fmt.Errorf("channel[%d] %q: url is required", i, ch.Name)
+		}
+		_, _, _, err := parseStreamURL(ch.URL)
+		if err != nil {
+			return fmt.Errorf("channel[%d] %q: %w", i, ch.Name, err)
+		}
+	}
+
+	return nil
+}
+
+type playlistJSON struct {
+	ChannelList []struct {
+		ChannelID   string `json:"channelId"`
+		ChannelName string `json:"channelName"`
+		PlayURL     string `json:"playUrl"`
+		PlayURLBak  string `json:"playUrlBak"`
+		LogoImg     string `json:"logoImg"`
+		Callsign    string `json:"callsign"`
+	} `json:"channelList"`
+}
+
+// LoadPlaylistJSON reads channel mappings from an external playlist.json file.
+func LoadPlaylistJSON(path string) ([]ChannelMapping, error) {
+	if path == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read playlist_json: %w", err)
+	}
+	var playlist playlistJSON
+	if err := json.Unmarshal(data, &playlist); err != nil {
+		return nil, fmt.Errorf("parse playlist_json: %w", err)
+	}
+
+	channels := make([]ChannelMapping, 0, len(playlist.ChannelList))
+	seen := make(map[string]bool)
+	for _, item := range playlist.ChannelList {
+		name := strings.TrimSpace(item.ChannelName)
+		url := cleanStreamURL(firstNonEmpty(item.PlayURL, item.PlayURLBak))
+		if name == "" || url == "" {
+			continue
+		}
+		if _, _, _, err := parseStreamURL(url); err != nil {
+			continue
+		}
+		key := name + "\x00" + url
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		channels = append(channels, ChannelMapping{
+			ID:   strings.TrimSpace(item.ChannelID),
+			Name: name,
+			URL:  url,
+			Logo: firstNonEmpty(item.LogoImg, item.Callsign),
+		})
+	}
+	return channels, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func cleanStreamURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	proto := strings.ToLower(u.Scheme)
+	if proto != "udp" && proto != "rtp" {
+		return ""
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if host == "" {
+		return ""
+	}
+	if port == "" {
+		port = "5000"
+	}
+	return fmt.Sprintf("%s://%s:%s", proto, host, port)
+}
+
+// ParseStreamURL extracts protocol, host, and port from a stream URL.
+// Accepts formats: "udp://239.1.1.1:5000" or "rtp://239.1.1.1:5000"
+func ParseStreamURL(rawURL string) (proto string, host string, port string, err error) {
+	return parseStreamURL(rawURL)
+}
+
+func parseStreamURL(rawURL string) (proto, host, port string, err error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", "", "", fmt.Errorf("invalid url: %w", err)
+	}
+
+	proto = strings.ToLower(u.Scheme)
+	if proto != "udp" && proto != "rtp" {
+		return "", "", "", fmt.Errorf("unsupported protocol %q, expected udp or rtp", proto)
+	}
+
+	host = u.Hostname()
+	if host == "" {
+		return "", "", "", fmt.Errorf("missing multicast address")
+	}
+
+	port = u.Port()
+	if port == "" {
+		port = "5000"
+	}
+
+	if net.ParseIP(host) == nil {
+		return "", "", "", fmt.Errorf("invalid multicast address %q", host)
+	}
+
+	return proto, host, port, nil
+}
+
+type epgJSON struct {
+	Datas []struct {
+		ScheduleList []epgProgram `json:"scheduleList"`
+	} `json:"datas"`
+}
+
+type epgProgram struct {
+	ChannelID string `json:"channelId"`
+	Name      string `json:"name"`
+	Explain   string `json:"explain"`
+	FullTime  string `json:"fullTime"`
+	Duration  string `json:"duration"`
+}
+
+type xmltv struct {
+	XMLName    xml.Name         `xml:"tv"`
+	Generator  string           `xml:"generator-info-name,attr,omitempty"`
+	Channels   []xmltvChannel   `xml:"channel"`
+	Programmes []xmltvProgramme `xml:"programme"`
+}
+
+type xmltvChannel struct {
+	ID          string      `xml:"id,attr"`
+	DisplayName []xmltvText `xml:"display-name"`
+	Icon        *xmltvIcon  `xml:"icon,omitempty"`
+}
+
+type xmltvProgramme struct {
+	Start   string      `xml:"start,attr"`
+	Stop    string      `xml:"stop,attr"`
+	Channel string      `xml:"channel,attr"`
+	Title   []xmltvText `xml:"title"`
+	Desc    *xmltvText  `xml:"desc,omitempty"`
+}
+
+type xmltvText struct {
+	Lang  string `xml:"lang,attr,omitempty"`
+	Value string `xml:",chardata"`
+}
+
+type xmltvIcon struct {
+	Src string `xml:"src,attr"`
+}
+
+// BuildXMLTV generates XMLTV data by combining playlist_json channels and *_epg.json files.
+func BuildXMLTV(playlistPath, epgDir string) ([]byte, error) {
+	channels, err := LoadPlaylistJSON(playlistPath)
+	if err != nil {
+		return nil, err
+	}
+	if epgDir == "" {
+		epgDir = filepath.Dir(playlistPath)
+	}
+
+	out := xmltv{Generator: "multicast-relay"}
+	channelByID := make(map[string]ChannelMapping)
+	for _, ch := range channels {
+		if ch.ID == "" {
+			continue
+		}
+		channelByID[ch.ID] = ch
+		xch := xmltvChannel{
+			ID:          ch.ID,
+			DisplayName: []xmltvText{{Value: ch.Name}},
+		}
+		if ch.Logo != "" {
+			xch.Icon = &xmltvIcon{Src: ch.Logo}
+		}
+		out.Channels = append(out.Channels, xch)
+	}
+
+	files, err := filepath.Glob(filepath.Join(epgDir, "*_epg.json"))
+	if err != nil {
+		return nil, fmt.Errorf("list epg files: %w", err)
+	}
+	for _, path := range files {
+		channelID := strings.TrimSuffix(filepath.Base(path), "_epg.json")
+		if _, ok := channelByID[channelID]; !ok {
+			continue
+		}
+		programmes, err := loadEPGProgrammes(path, channelID)
+		if err != nil {
+			continue
+		}
+		out.Programmes = append(out.Programmes, programmes...)
+	}
+
+	data, err := xml.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal xmltv: %w", err)
+	}
+	return append([]byte(xml.Header), data...), nil
+}
+
+func loadEPGProgrammes(path, channelID string) ([]xmltvProgramme, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var epg epgJSON
+	if err := json.Unmarshal(data, &epg); err != nil {
+		return nil, err
+	}
+	var programmes []xmltvProgramme
+	for _, day := range epg.Datas {
+		for _, item := range day.ScheduleList {
+			if item.ChannelID != "" && item.ChannelID != channelID {
+				continue
+			}
+			start, stop, ok := programmeTimes(item)
+			if !ok || strings.TrimSpace(item.Name) == "" {
+				continue
+			}
+			programme := xmltvProgramme{
+				Start:   start,
+				Stop:    stop,
+				Channel: channelID,
+				Title:   []xmltvText{{Lang: "zh", Value: strings.TrimSpace(item.Name)}},
+			}
+			if strings.TrimSpace(item.Explain) != "" {
+				programme.Desc = &xmltvText{Lang: "zh", Value: strings.TrimSpace(item.Explain)}
+			}
+			programmes = append(programmes, programme)
+		}
+	}
+	return programmes, nil
+}
+
+func programmeTimes(item epgProgram) (string, string, bool) {
+	startUnix, err := strconv.ParseInt(item.FullTime, 10, 64)
+	if err != nil || startUnix <= 0 {
+		return "", "", false
+	}
+	duration, err := strconv.ParseInt(item.Duration, 10, 64)
+	if err != nil || duration <= 0 {
+		return "", "", false
+	}
+	start := time.Unix(startUnix, 0)
+	stop := start.Add(time.Duration(duration) * time.Second)
+	return xmltvTime(start), xmltvTime(stop), true
+}
+
+func xmltvTime(t time.Time) string {
+	_, offset := t.Zone()
+	sign := "+"
+	if offset < 0 {
+		sign = "-"
+		offset = -offset
+	}
+	return fmt.Sprintf("%s %s%02d%02d", t.Format("20060102150405"), sign, offset/3600, offset%3600/60)
+}
+
+// StreamKey returns a unique key for a stream from a URL, e.g. "udp:239.1.1.1:5000".
+func StreamKey(proto, host, port string) string {
+	return fmt.Sprintf("%s:%s:%s", proto, host, port)
+}

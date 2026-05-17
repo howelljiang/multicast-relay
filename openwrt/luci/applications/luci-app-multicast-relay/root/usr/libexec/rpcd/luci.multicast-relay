@@ -1,0 +1,95 @@
+#!/bin/sh
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+json_error() {
+	printf '{"error":"%s"}\n' "$(json_escape "$1")"
+}
+
+get_port() {
+	local listen port
+	listen="$(uci -q get multicast-relay.main.http_listen)"
+	listen="${listen:-0.0.0.0:8088}"
+	port="${listen##*:}"
+	case "$port" in
+		''|*[!0-9]*) port=8088 ;;
+	esac
+	printf '%s' "$port"
+}
+
+backend_url() {
+	printf 'http://127.0.0.1:%s%s' "$(get_port)" "$1"
+}
+
+call_get() {
+	curl -fsS --connect-timeout 2 --max-time 10 "$(backend_url "$1")"
+}
+
+call_get_array() {
+	local name body
+	name="$1"
+	body="$(call_get "$2")" || return 1
+	printf '{"%s":%s}\n' "$name" "${body:-[]}"
+}
+
+call_post() {
+	curl -fsS --connect-timeout 2 --max-time 10 -X POST "$(backend_url "$1")"
+}
+
+read_id() {
+	jsonfilter -q -e '@.id'
+}
+
+case "$1" in
+	list)
+		cat <<'JSON'
+{
+  "stats": {},
+  "streams": {},
+  "clients": {},
+  "refresh_status": {},
+  "refresh": {},
+  "kick_client": { "id": "String" }
+}
+JSON
+		;;
+	call)
+		case "$2" in
+			stats)
+				call_get '/api/stats' || json_error 'failed to load stats'
+				;;
+			streams)
+				call_get_array streams '/api/streams' || json_error 'failed to load streams'
+				;;
+			clients)
+				call_get_array clients '/api/clients' || json_error 'failed to load clients'
+				;;
+			refresh_status)
+				call_get '/api/refresh/status' || json_error 'failed to load refresh status'
+				;;
+			refresh)
+				call_post '/api/refresh' >/dev/null && printf '{}\n' || json_error 'failed to start refresh'
+				;;
+			kick_client)
+				id="$(read_id)"
+				case "$id" in
+					''|*[!A-Za-z0-9._~-]*)
+						json_error 'invalid client id'
+						exit 1
+						;;
+				esac
+				call_post "/api/clients/kick?id=$id" >/dev/null && printf '{}\n' || json_error 'failed to kick client'
+				;;
+			*)
+				json_error 'unknown method'
+				exit 1
+				;;
+		esac
+		;;
+	*)
+		json_error 'usage: luci.multicast-relay <list|call> [method]'
+		exit 1
+		;;
+esac

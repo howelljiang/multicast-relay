@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/multicast-relay
+
+start_service() {
+    procd_open_instance
+    procd_set_param command "$PROG"
+    procd_append_param command -config /etc/config/multicast-relay
+    procd_set_param respawn 3600 5 5
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_set_param limits nofile=65536 nproc=512
+    procd_close_instance
+}
+
+service_triggers() {
+    procd_add_reload_trigger "multicast-relay"
+}

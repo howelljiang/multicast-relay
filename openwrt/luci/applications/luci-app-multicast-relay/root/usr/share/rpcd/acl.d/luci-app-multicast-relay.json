@@ -1,0 +1,27 @@
+{
+  "luci-app-multicast-relay": {
+    "description": "IPTV Multicast Relay status page access",
+    "read": {
+      "ubus": {
+        "luci.multicast-relay": [
+          "stats",
+          "streams",
+          "clients",
+          "refresh_status"
+        ],
+        "uci": [ "get" ]
+      },
+      "uci": [ "multicast-relay" ]
+    },
+    "write": {
+      "ubus": {
+        "luci.multicast-relay": [
+          "refresh",
+          "kick_client"
+        ],
+        "uci": [ "add", "apply", "confirm", "delete", "order", "set" ]
+      },
+      "uci": [ "multicast-relay" ]
+    }
+  }
+}

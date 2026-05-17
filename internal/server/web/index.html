@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>IPTV Player</title>
+<link rel="stylesheet" href="/player.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="logo">IPTV Player</div>
+    <div id="channel-controls">
+      <input type="text" id="url-input" placeholder="udp://239.1.1.1:5000" autocomplete="off">
+      <button id="btn-play-url">Play</button>
+    </div>
+    <ul id="channel-list"></ul>
+  </aside>
+  <main id="player-area">
+    <div id="video-container">
+      <video id="video" autoplay playsinline muted></video>
+      <div id="loading" style="display:none">Connecting...</div>
+      <div id="stream-info"></div>
+    </div>
+    <div id="controls">
+      <span id="status">Waiting for stream...</span>
+      <span id="stats"></span>
+    </div>
+  </main>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js"></script>
+<script src="/player.js"></script>
+</body>
+</html>

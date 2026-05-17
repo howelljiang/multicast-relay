@@ -1,0 +1,160 @@
+<%+header%>
+<h2><%:IPTV Multicast Relay - Status%></h2>
+
+<div id="relay-summary">
+  <p><em><%:Loading service status...%></em></p>
+</div>
+
+<h3><%:Playlist/EPG Refresh%></h3>
+<div id="relay-refresh">
+  <p><em><%:Loading refresh status...%></em></p>
+</div>
+
+<h3><%:Raw HTTP Clients%></h3>
+<div id="relay-clients">
+  <p><em><%:Loading clients...%></em></p>
+</div>
+
+<h3><%:Shared Streams%></h3>
+<div id="relay-streams">
+  <p><em><%:Loading stream status...%></em></p>
+</div>
+
+<script>
+(function() {
+  let kicking = false;
+
+  function escapeHtml(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatMB(bytes) {
+    return ((bytes || 0) / 1048576).toFixed(1) + ' MB';
+  }
+
+  function formatDuration(startTime) {
+    const start = new Date(startTime).getTime();
+    if (!start) return '-';
+    const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = seconds % 60;
+    if (h > 0) return h + 'h ' + m + 'm ' + s + 's';
+    if (m > 0) return m + 'm ' + s + 's';
+    return s + 's';
+  }
+
+  function renderSummary(stats) {
+    const html = '<table class="cbi-section-table">'
+      + '<tr><th><%:Listen Address%></th><td>' + escapeHtml(stats.listenAddr || '-') + '</td></tr>'
+      + '<tr><th><%:Multicast Interface%></th><td>' + escapeHtml(stats.multicastInterface || '<system default>') + '</td></tr>'
+      + '<tr><th><%:Raw HTTP Clients%></th><td>' + escapeHtml(stats.rawHTTPClients || 0) + ' / ' + escapeHtml(stats.maxClients || 0) + '</td></tr>'
+      + '<tr><th><%:Shared Streams%></th><td>' + escapeHtml(stats.activeStreams || 0) + '</td></tr>'
+      + '</table>';
+    document.getElementById('relay-summary').innerHTML = html;
+  }
+
+  function renderRefreshStatus(status) {
+    const el = document.getElementById('relay-refresh');
+    const lastStart = status && status.lastStart ? new Date(status.lastStart).toLocaleString() : '-';
+    const lastEnd = status && status.lastEnd ? new Date(status.lastEnd).toLocaleString() : '-';
+    const running = status && status.running ? '<%:Running%>' : '<%:Idle%>';
+    const success = status && status.lastSuccess ? '<%:Success%>' : '<%:Not successful%>';
+    const html = '<table class="cbi-section-table">'
+      + '<tr><th><%:State%></th><td>' + escapeHtml(running) + '</td></tr>'
+      + '<tr><th><%:Last Start%></th><td>' + escapeHtml(lastStart) + '</td></tr>'
+      + '<tr><th><%:Last End%></th><td>' + escapeHtml(lastEnd) + '</td></tr>'
+      + '<tr><th><%:Last Result%></th><td>' + escapeHtml(success) + '</td></tr>'
+      + '<tr><th><%:Channels%></th><td>' + escapeHtml(status ? status.channelCount || 0 : 0) + '</td></tr>'
+      + '<tr><th><%:EPG%></th><td>' + escapeHtml(status ? (status.epgSuccess || 0) + ' OK / ' + (status.epgFailed || 0) + ' Failed' : '-') + '</td></tr>'
+      + '<tr><th><%:Error%></th><td>' + escapeHtml(status && status.lastError ? status.lastError : '-') + '</td></tr>'
+      + '</table><p><button class="cbi-button cbi-button-apply" id="btn-refresh-now"><%:Refresh now%></button></p>';
+    el.innerHTML = html;
+  }
+
+  function renderClients(clients) {
+    const el = document.getElementById('relay-clients');
+    if (!clients || clients.length === 0) {
+      el.innerHTML = '<p><em><%:No raw HTTP clients.%></em></p>';
+      return;
+    }
+
+    let html = '<table class="cbi-section-table"><tr>'
+      + '<th><%:Stream%></th><th><%:Client IP%></th><th><%:Endpoint%></th>'
+      + '<th><%:Duration%></th><th><%:Sent%></th><th><%:User-Agent%></th><th><%:Action%></th></tr>';
+    clients.forEach(c => {
+      html += '<tr>'
+        + '<td><code>' + escapeHtml(c.stream || c.addr) + '</code></td>'
+        + '<td>' + escapeHtml(c.remoteAddr) + '</td>'
+        + '<td>' + escapeHtml(c.endpoint) + '</td>'
+        + '<td>' + escapeHtml(formatDuration(c.startTime)) + '</td>'
+        + '<td>' + escapeHtml(formatMB(c.bytesSent)) + '</td>'
+        + '<td style="max-width: 320px; overflow-wrap: anywhere;">' + escapeHtml(c.userAgent) + '</td>'
+        + '<td><button class="cbi-button cbi-button-remove" data-client-id="' + escapeHtml(c.id) + '"><%:Kick%></button></td>'
+        + '</tr>';
+    });
+    html += '</table>';
+    el.innerHTML = html;
+  }
+
+  function renderStreams(streams) {
+    const el = document.getElementById('relay-streams');
+    if (!streams || streams.length === 0) {
+      el.innerHTML = '<p><em><%:No shared WebSocket/HLS streams.%></em></p>';
+      return;
+    }
+
+    let html = '<table class="cbi-section-table"><tr><th><%:Stream%></th><th><%:Address%></th><th><%:Clients%></th><th><%:Bytes Read%></th></tr>';
+    streams.forEach(s => {
+      html += '<tr><td>' + escapeHtml(s.key || s.Key) + '</td><td>' + escapeHtml(s.addr || s.Addr)
+        + '</td><td>' + escapeHtml(s.subscriberCount || s.SubscriberCount || 0)
+        + '</td><td>' + escapeHtml(formatMB(s.bytesRead || s.BytesRead || 0)) + '</td></tr>';
+    });
+    html += '</table>';
+    el.innerHTML = html;
+  }
+
+  function refresh() {
+    if (kicking) return;
+    Promise.all([
+      fetch('/api/stats').then(r => r.json()),
+      fetch('/api/clients').then(r => r.json()),
+      fetch('/api/streams').then(r => r.json()),
+      fetch('/api/refresh/status').then(r => r.json())
+    ]).then(([stats, clients, streams, refreshStatus]) => {
+      renderSummary(stats || {});
+      renderRefreshStatus(refreshStatus || {});
+      renderClients(clients || []);
+      renderStreams(streams || []);
+    }).catch(() => {
+      document.getElementById('relay-summary').innerHTML = '<p><%:Error loading status. Is multicast-relay running?%></p>';
+    });
+  }
+
+  document.getElementById('relay-refresh').addEventListener('click', function(e) {
+    if (!e.target || e.target.id !== 'btn-refresh-now') return;
+    e.target.disabled = true;
+    fetch('/api/refresh', { method: 'POST' })
+      .then(() => setTimeout(refresh, 500));
+  });
+
+  document.getElementById('relay-clients').addEventListener('click', function(e) {
+    const id = e.target && e.target.getAttribute('data-client-id');
+    if (!id) return;
+    kicking = true;
+    e.target.disabled = true;
+    fetch('/api/clients/kick?id=' + encodeURIComponent(id), { method: 'POST' })
+      .then(() => setTimeout(refresh, 500))
+      .finally(() => { kicking = false; });
+  });
+
+  refresh();
+  setInterval(refresh, 3000);
+})();
+</script>
+<%+footer%>
