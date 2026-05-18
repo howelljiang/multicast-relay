@@ -15,10 +15,11 @@ import (
 
 // ChannelMapping represents an optional friendly name mapping for a multicast stream.
 type ChannelMapping struct {
-	ID   string
-	Name string
-	URL  string // "udp://239.1.1.1:5000" or "rtp://239.1.1.1:5000"
-	Logo string
+	ID       string
+	Name     string
+	URL      string // "udp://239.1.1.1:5000" or "rtp://239.1.1.1:5000"
+	Logo     string
+	Category string
 }
 
 // Config holds the service configuration.
@@ -39,6 +40,12 @@ type Config struct {
 	ChannelsScript       string
 	EPGScript            string
 	RefreshOnStart       bool
+	SniffEnabled         bool
+	SniffInterface       string
+	SniffOutputDir       string
+	SniffSampleDir       string
+	SniffMaxBodyBytes    int
+	SniffRetentionHours  int
 	Channels             []ChannelMapping
 }
 
@@ -58,6 +65,10 @@ func DefaultConfig() *Config {
 		RefreshIntervalHours: 24,
 		ChannelsScript:       "/usr/share/multicast-relay/getChannelsList.sh",
 		EPGScript:            "/usr/share/multicast-relay/getPlaybillsByChannelId.sh",
+		SniffOutputDir:       "/etc/multicast-relay/sniff",
+		SniffSampleDir:       "/tmp/multicast-relay/sniff/samples",
+		SniffMaxBodyBytes:    1024 * 1024,
+		SniffRetentionHours:  24,
 	}
 }
 
@@ -106,6 +117,26 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("epg_script cannot be empty when refresh is enabled")
 		}
 	}
+	if c.SniffEnabled {
+		if c.SniffInterface == "" {
+			return fmt.Errorf("sniff_interface cannot be empty when sniff is enabled")
+		}
+		if _, err := net.InterfaceByName(c.SniffInterface); err != nil {
+			return fmt.Errorf("invalid sniff_interface %q: %w", c.SniffInterface, err)
+		}
+	}
+	if c.SniffOutputDir == "" {
+		return fmt.Errorf("sniff_output_dir cannot be empty")
+	}
+	if c.SniffSampleDir == "" {
+		return fmt.Errorf("sniff_sample_dir cannot be empty")
+	}
+	if c.SniffMaxBodyBytes <= 0 {
+		return fmt.Errorf("sniff_max_body_bytes must be positive")
+	}
+	if c.SniffRetentionHours <= 0 {
+		return fmt.Errorf("sniff_retention_hours must be positive")
+	}
 
 	for i, ch := range c.Channels {
 		if ch.Name == "" {
@@ -125,12 +156,16 @@ func (c *Config) Validate() error {
 
 type playlistJSON struct {
 	ChannelList []struct {
-		ChannelID   string `json:"channelId"`
-		ChannelName string `json:"channelName"`
-		PlayURL     string `json:"playUrl"`
-		PlayURLBak  string `json:"playUrlBak"`
-		LogoImg     string `json:"logoImg"`
-		Callsign    string `json:"callsign"`
+		ChannelID    string `json:"channelId"`
+		ChannelName  string `json:"channelName"`
+		PlayURL      string `json:"playUrl"`
+		PlayURLBak   string `json:"playUrlBak"`
+		LogoImg      string `json:"logoImg"`
+		Callsign     string `json:"callsign"`
+		Category     string `json:"category"`
+		CategoryName string `json:"categoryName"`
+		ClassName    string `json:"className"`
+		GroupName    string `json:"groupName"`
 	} `json:"channelList"`
 }
 
@@ -165,10 +200,11 @@ func LoadPlaylistJSON(path string) ([]ChannelMapping, error) {
 		}
 		seen[key] = true
 		channels = append(channels, ChannelMapping{
-			ID:   strings.TrimSpace(item.ChannelID),
-			Name: name,
-			URL:  url,
-			Logo: firstNonEmpty(item.LogoImg, item.Callsign),
+			ID:       strings.TrimSpace(item.ChannelID),
+			Name:     name,
+			URL:      url,
+			Logo:     firstNonEmpty(item.LogoImg, item.Callsign),
+			Category: firstNonEmpty(item.Category, item.CategoryName, item.ClassName, item.GroupName),
 		})
 	}
 	return channels, nil
@@ -332,6 +368,45 @@ func BuildXMLTV(playlistPath, epgDir string) ([]byte, error) {
 	return append([]byte(xml.Header), data...), nil
 }
 
+type GuideProgram struct {
+	Title string `json:"title"`
+	Start string `json:"start"`
+	Stop  string `json:"stop"`
+}
+
+func LoadGuidePrograms(path, channelID string, dayStart, dayEnd time.Time) ([]GuideProgram, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var epg epgJSON
+	if err := json.Unmarshal(data, &epg); err != nil {
+		return nil, err
+	}
+	programs := make([]GuideProgram, 0)
+	for _, day := range epg.Datas {
+		for _, item := range day.ScheduleList {
+			if item.ChannelID != "" && item.ChannelID != channelID {
+				continue
+			}
+			title := strings.TrimSpace(item.Name)
+			if title == "" {
+				continue
+			}
+			start, stop, _, ok := programmeTimeRange(item)
+			if !ok || !stop.After(dayStart) || !start.Before(dayEnd) {
+				continue
+			}
+			programs = append(programs, GuideProgram{
+				Title: title,
+				Start: start.Format("15:04"),
+				Stop:  stop.Format("15:04"),
+			})
+		}
+	}
+	return programs, nil
+}
+
 func loadEPGProgrammes(path, channelID string) ([]xmltvProgramme, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -367,17 +442,25 @@ func loadEPGProgrammes(path, channelID string) ([]xmltvProgramme, error) {
 }
 
 func programmeTimes(item epgProgram) (string, string, bool) {
+	start, stop, _, ok := programmeTimeRange(item)
+	if !ok {
+		return "", "", false
+	}
+	return xmltvTime(start), xmltvTime(stop), true
+}
+
+func programmeTimeRange(item epgProgram) (time.Time, time.Time, int64, bool) {
 	startUnix, err := strconv.ParseInt(item.FullTime, 10, 64)
 	if err != nil || startUnix <= 0 {
-		return "", "", false
+		return time.Time{}, time.Time{}, 0, false
 	}
 	duration, err := strconv.ParseInt(item.Duration, 10, 64)
 	if err != nil || duration <= 0 {
-		return "", "", false
+		return time.Time{}, time.Time{}, 0, false
 	}
 	start := time.Unix(startUnix, 0)
 	stop := start.Add(time.Duration(duration) * time.Second)
-	return xmltvTime(start), xmltvTime(stop), true
+	return start, stop, duration, true
 }
 
 func xmltvTime(t time.Time) string {

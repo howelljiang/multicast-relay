@@ -5,10 +5,10 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 BINARY := multicast-relay
 
 build:
-	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/multicast-relay/
+	go build -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/multicast-relay/
 
 build-openwrt:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -trimpath -o $(BINARY) ./cmd/multicast-relay/
+	GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -trimpath -o $(BINARY) ./cmd/multicast-relay/
 
 test:
 	go test ./...

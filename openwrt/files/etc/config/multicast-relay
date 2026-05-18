@@ -15,6 +15,12 @@ config multicast-relay 'main'
     option channels_script '/usr/share/multicast-relay/getChannelsList.sh'
     option epg_script '/usr/share/multicast-relay/getPlaybillsByChannelId.sh'
     option refresh_on_start '0'
+    option sniff_enabled '0'
+    option sniff_interface ''
+    option sniff_output_dir '/etc/multicast-relay/sniff'
+    option sniff_sample_dir '/tmp/multicast-relay/sniff/samples'
+    option sniff_max_body_bytes '1048576'
+    option sniff_retention_hours '24'
 
 # Channel mapping examples (optional, used for M3U playlist)
 # config channel 'cctv1'

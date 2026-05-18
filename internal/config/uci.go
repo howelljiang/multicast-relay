@@ -21,6 +21,10 @@ import (
 //	    option max_clients '32'
 //	    option max_clients_per_stream '8'
 //	    option ffmpeg_path '/usr/bin/ffmpeg'
+//	    option sniff_enabled '0'
+//	    option sniff_interface 'br-iptv'
+//	    option sniff_output_dir '/etc/multicast-relay/sniff'
+//	    option sniff_sample_dir '/tmp/multicast-relay/sniff/samples'
 //
 //	config channel 'cctv1'
 //	    option name 'CCTV-1 HD'
@@ -157,6 +161,22 @@ func applyMainOptions(data []byte, cfg *Config) {
 				cfg.EPGScript = value
 			case "refresh_on_start":
 				cfg.RefreshOnStart = value == "1"
+			case "sniff_enabled":
+				cfg.SniffEnabled = value == "1"
+			case "sniff_interface":
+				cfg.SniffInterface = value
+			case "sniff_output_dir":
+				cfg.SniffOutputDir = value
+			case "sniff_sample_dir":
+				cfg.SniffSampleDir = value
+			case "sniff_max_body_bytes":
+				if n, err := strconv.Atoi(value); err == nil {
+					cfg.SniffMaxBodyBytes = n
+				}
+			case "sniff_retention_hours":
+				if n, err := strconv.Atoi(value); err == nil {
+					cfg.SniffRetentionHours = n
+				}
 			}
 		}
 	}

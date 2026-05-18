@@ -20,7 +20,7 @@ include ../../lang/golang/golang-package.mk
 
 GO_PKG:=multicast-relay
 GO_PKG_BUILD_PKG:=./cmd/multicast-relay/
-CGO_ENABLED:=0
+CGO_ENABLED:=1
 GO_PKG_LDFLAGS:=-s -w
 GO_PKG_LDFLAGS_X:=$(GO_PKG)/cmd/multicast-relay.version=$(PKG_VERSION)
 
@@ -29,7 +29,7 @@ define Package/multicast-relay
   CATEGORY:=Multimedia
   TITLE:=IPTV Multicast to Unicast Relay
   URL:=https://github.com/example/multicast-relay
-  DEPENDS:=+libc $(GO_ARCH_DEPENDS)
+  DEPENDS:=+libc +libpcap $(GO_ARCH_DEPENDS)
 endef
 
 define Package/multicast-relay/description

@@ -38,8 +38,27 @@ call_post() {
 	curl -fsS --connect-timeout 2 --max-time 10 -X POST "$(backend_url "$1")"
 }
 
+call_post_json() {
+	curl -fsS --connect-timeout 2 --max-time 10 -H 'Content-Type: application/json' -X POST --data-binary @- "$(backend_url "$1")"
+}
+
 read_id() {
 	jsonfilter -q -e '@.id'
+}
+
+read_date() {
+	jsonfilter -q -e '@.date'
+}
+
+read_name() {
+	jsonfilter -q -e '@.providerName'
+}
+
+safe_arg() {
+	case "$1" in
+		''|*[!A-Za-z0-9._~-]*) return 1 ;;
+	esac
+	return 0
 }
 
 case "$1" in
@@ -49,6 +68,16 @@ case "$1" in
   "stats": {},
   "streams": {},
   "clients": {},
+  "channels": {},
+  "guide": { "date": "String" },
+  "sniff_status": {},
+  "sniff_start": {},
+  "sniff_stop": {},
+  "sniff_candidates": {},
+  "sniff_candidate": { "id": "String" },
+  "sniff_confirm": { "id": "String", "providerName": "String", "type": "String", "fieldMapping": "Table", "trustedPrivate": "Table", "includePrivate": "Boolean" },
+  "sniff_templates": {},
+  "sniff_generate": { "providerName": "String", "preview": "Boolean" },
   "refresh_status": {},
   "refresh": {},
   "kick_client": { "id": "String" }
@@ -66,8 +95,45 @@ JSON
 			clients)
 				call_get_array clients '/api/clients' || json_error 'failed to load clients'
 				;;
+			channels)
+				call_get_array channels '/api/channels' || json_error 'failed to load channels'
+				;;
+			guide)
+				date="$(read_date)"
+				case "$date" in
+					'') call_get '/api/guide' || json_error 'failed to load guide' ;;
+					[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) call_get "/api/guide?date=$date" || json_error 'failed to load guide' ;;
+					*) json_error 'invalid date'; exit 1 ;;
+				esac
+				;;
 			refresh_status)
 				call_get '/api/refresh/status' || json_error 'failed to load refresh status'
+				;;
+			sniff_status)
+				call_get '/api/sniff/status' || json_error 'failed to load sniff status'
+				;;
+			sniff_start)
+				call_post '/api/sniff/start' >/dev/null && printf '{}\n' || json_error 'failed to start sniff'
+				;;
+			sniff_stop)
+				call_post '/api/sniff/stop' >/dev/null && printf '{}\n' || json_error 'failed to stop sniff'
+				;;
+			sniff_candidates)
+				call_get '/api/sniff/candidates' || json_error 'failed to load sniff candidates'
+				;;
+			sniff_candidate)
+				id="$(read_id)"
+				if ! safe_arg "$id"; then json_error 'invalid id'; exit 1; fi
+				call_get "/api/sniff/candidates?id=$id" || json_error 'failed to load sniff candidate'
+				;;
+			sniff_confirm)
+				call_post_json '/api/sniff/confirm' >/dev/null && printf '{}\n' || json_error 'failed to confirm sniff candidate'
+				;;
+			sniff_templates)
+				call_get '/api/sniff/templates' || json_error 'failed to load sniff templates'
+				;;
+			sniff_generate)
+				call_post_json '/api/sniff/generate' || json_error 'failed to generate sniff scripts'
 				;;
 			refresh)
 				call_post '/api/refresh' >/dev/null && printf '{}\n' || json_error 'failed to start refresh'
