@@ -60,6 +60,32 @@ body {
 
 #url-input:focus { border-color: var(--accent); }
 
+#playback-controls {
+  padding: 0 12px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+#playback-controls label {
+  color: #8b949e;
+}
+
+#playback-mode {
+  flex: 1;
+  padding: 6px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+#playback-mode:focus { border-color: var(--accent); }
+
 #channel-filters {
   padding: 0 12px 12px;
   display: flex;

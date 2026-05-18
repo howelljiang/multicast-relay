@@ -10,6 +10,7 @@ const urlInput = document.getElementById('url-input');
 const statsEl = document.getElementById('stats');
 const categoryFilter = document.getElementById('category-filter');
 const channelSearch = document.getElementById('channel-search');
+const playbackMode = document.getElementById('playback-mode');
 const epgTitle = document.getElementById('epg-title');
 const epgTimeline = document.getElementById('epg-timeline');
 
@@ -21,6 +22,11 @@ let statsTimer = null;
 let retryTimer = null;
 let retryCount = 0;
 let playSerial = 0;
+let activePlaybackMode = 'direct';
+let autoFallbackUsed = false;
+let stallTimer = null;
+let lastPlaybackTime = 0;
+let lastPlaybackProgressAt = Date.now();
 
 function getStreamFromURL(url) {
   const match = url.match(/^(udp|rtp):\/\/([\d.]+):(\d+)/);
@@ -332,12 +338,51 @@ function loadChannels() {
     });
 }
 
-function tsURL(stream) {
+function directTSURL(stream) {
   return window.location.origin + '/ts/' + stream.proto + '/' + stream.addr + ':' + stream.port;
+}
+
+function transcodeURL(stream) {
+  return window.location.origin + '/transcode/' + stream.proto + '/' + stream.addr + ':' + stream.port;
+}
+
+function selectedPlaybackMode() {
+  return playbackMode ? playbackMode.value : 'auto';
+}
+
+function playbackURL(stream) {
+  return activePlaybackMode === 'compatible' ? transcodeURL(stream) : directTSURL(stream);
+}
+
+function playbackLabel() {
+  return activePlaybackMode === 'compatible' ? 'compatible transcoded stream' : 'direct MPEG-TS';
+}
+
+function shouldFallbackToCompatible(reason) {
+  const mode = selectedPlaybackMode();
+  if (mode !== 'auto' || activePlaybackMode !== 'direct' || autoFallbackUsed) return false;
+  return reason.indexOf('MediaError') >= 0 || reason.indexOf('MediaMSEError') >= 0 || reason.indexOf('video playback error') >= 0;
+}
+
+function clearStallTimer() {
+  if (stallTimer) {
+    clearTimeout(stallTimer);
+    stallTimer = null;
+  }
+}
+
+function markPlaybackProgress() {
+  if (!video) return;
+  if (video.currentTime !== lastPlaybackTime) {
+    lastPlaybackTime = video.currentTime;
+    lastPlaybackProgressAt = Date.now();
+  }
 }
 
 function playStream(stream, updateURL) {
   retryCount = 0;
+  autoFallbackUsed = false;
+  activePlaybackMode = selectedPlaybackMode() === 'compatible' ? 'compatible' : 'direct';
   stop();
   if (updateURL !== false) updatePageURL(stream);
   connect(stream);
@@ -346,13 +391,25 @@ function playStream(stream, updateURL) {
 function reconnect(stream, reason) {
   const serial = playSerial;
   if (!stream || retryTimer) return;
+  if (shouldFallbackToCompatible(reason)) {
+    autoFallbackUsed = true;
+    activePlaybackMode = 'compatible';
+    retryCount = 0;
+    statusEl.textContent = reason + ', switching to compatible transcoded playback...';
+    stopForReconnect();
+    window.setTimeout(function() {
+      if (serial !== playSerial) return;
+      connect(stream);
+    }, 0);
+    return;
+  }
+  stopForReconnect();
   retryCount++;
   const delay = Math.min(10000, 1000 * retryCount);
   statusEl.textContent = reason + ', reconnecting in ' + Math.round(delay / 1000) + 's...';
   retryTimer = setTimeout(function() {
     retryTimer = null;
     if (serial !== playSerial) return;
-    stopForReconnect();
     connect(stream);
   }, delay);
 }
@@ -367,6 +424,7 @@ function stop() {
     clearInterval(statsTimer);
     statsTimer = null;
   }
+  clearStallTimer();
   if (player) {
     try { player.pause(); } catch (e) {}
     try { player.unload(); } catch (e) {}
@@ -386,6 +444,7 @@ function stopForReconnect() {
     clearInterval(statsTimer);
     statsTimer = null;
   }
+  clearStallTimer();
   if (player) {
     try { player.pause(); } catch (e) {}
     try { player.unload(); } catch (e) {}
@@ -402,12 +461,14 @@ function stopForReconnect() {
 
 function connect(stream) {
   const serial = playSerial;
+  lastPlaybackTime = 0;
+  lastPlaybackProgressAt = Date.now();
   currentStream = stream;
   currentChannelKey = streamKey(stream);
   setActiveChannel();
   loadEPG();
-  streamInfo.textContent = stream.proto.toUpperCase() + ' ' + stream.addr + ':' + stream.port;
-  statusEl.textContent = 'Connecting to raw MPEG-TS stream...';
+  streamInfo.textContent = stream.proto.toUpperCase() + ' ' + stream.addr + ':' + stream.port + ' / ' + (activePlaybackMode === 'compatible' ? 'Compatible' : 'Direct');
+  statusEl.textContent = 'Connecting to ' + playbackLabel() + '...';
   loading.style.display = 'block';
 
   if (typeof mpegts === 'undefined') {
@@ -422,7 +483,7 @@ function connect(stream) {
   player = mpegts.createPlayer({
     type: 'mpegts',
     isLive: true,
-    url: tsURL(stream),
+    url: playbackURL(stream),
   }, {
     enableWorker: true,
     liveBufferLatencyChasing: true,
@@ -434,6 +495,10 @@ function connect(stream) {
   player.on(mpegts.Events.ERROR, function(type, detail, info) {
     if (serial !== playSerial) return;
     console.error('mpegts error:', type, detail, info);
+    if (String(type).indexOf('Network') < 0 && Date.now() - lastPlaybackProgressAt < 3000) {
+      statusEl.textContent = 'Playback warning: ' + type + ' / ' + detail;
+      return;
+    }
     reconnect(stream, 'mpegts error: ' + type + ' / ' + detail);
   });
 
@@ -467,15 +532,19 @@ function onLoadedMetadata() {
 function onPlaying() {
   retryCount = 0;
   loading.style.display = 'none';
-  statusEl.textContent = 'Playing raw MPEG-TS';
+  statusEl.textContent = 'Playing ' + playbackLabel();
 }
 
 function updateStats() {
   if (!video) return;
+  markPlaybackProgress();
   const size = video.videoWidth && video.videoHeight ? video.videoWidth + 'x' + video.videoHeight : 'no frame';
   statsEl.textContent = size + ' / ' + video.currentTime.toFixed(1) + 's';
   if (video.videoWidth > 0 && video.videoHeight > 0 && video.currentTime > 0) {
     loading.style.display = 'none';
+  }
+  if (currentStream && !video.paused && Date.now() - lastPlaybackProgressAt > 8000) {
+    reconnect(currentStream, 'playback stopped progressing');
   }
 }
 
@@ -484,7 +553,14 @@ video.addEventListener('error', function() {
 });
 
 video.addEventListener('stalled', function() {
-  if (currentStream) reconnect(currentStream, 'stream stalled');
+  if (!currentStream || stallTimer) return;
+  statusEl.textContent = 'Stream stalled, checking playback progress...';
+  stallTimer = setTimeout(function() {
+    stallTimer = null;
+    if (currentStream && Date.now() - lastPlaybackProgressAt > 5000) {
+      reconnect(currentStream, 'stream stalled');
+    }
+  }, 3000);
 });
 
 video.addEventListener('click', function() {
@@ -510,6 +586,11 @@ urlInput.addEventListener('keydown', function(e) {
 
 categoryFilter.addEventListener('change', renderChannelList);
 channelSearch.addEventListener('input', renderChannelList);
+  if (playbackMode) {
+    playbackMode.addEventListener('change', function() {
+      if (currentStream) playStream(currentStream, false);
+    });
+  }
 
 (function() {
   loadChannels();

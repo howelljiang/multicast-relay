@@ -18,6 +18,8 @@ import (
 	"github.com/yapingcat/gomedia/go-mpeg2"
 )
 
+const streamReadTimeout = 10 * time.Second
+
 // StreamStatus holds runtime statistics for a stream.
 type StreamStatus struct {
 	Key             string    `json:"key"`
@@ -146,12 +148,20 @@ func (s *Stream) runLoop() {
 		default:
 		}
 
-		data, err := s.reader.ReadPacket()
+		data, err := s.reader.ReadPacketTimeout(streamReadTimeout)
 		if err != nil {
 			select {
 			case <-s.ctx.Done():
 				return
 			default:
+				if err == multicast.ErrReadTimeout {
+					log.Printf("stream %s: no packets for %s, reconnecting", s.Key, streamReadTimeout)
+					if err := s.reconnectReader(); err != nil {
+						log.Printf("stream %s: reconnect failed: %v", s.Key, err)
+						time.Sleep(time.Second)
+					}
+					continue
+				}
 				log.Printf("stream %s: read error: %v", s.Key, err)
 				continue
 			}
@@ -202,6 +212,19 @@ func (s *Stream) runLoop() {
 			s.hlsMuxer.WriteTSPacket(data)
 		}
 	}
+}
+
+func (s *Stream) reconnectReader() error {
+	reader, err := multicast.NewReader(s.Addr, s.Port, s.Iface, s.BufferSize)
+	if err != nil {
+		return err
+	}
+	oldReader := s.reader
+	s.reader = reader
+	if oldReader != nil {
+		oldReader.Close()
+	}
+	return nil
 }
 
 func (s *Stream) drainVideo() {

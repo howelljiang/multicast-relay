@@ -23,6 +23,8 @@ import (
 	"multicast-relay/internal/stream"
 )
 
+const rawTSReadTimeout = 10 * time.Second
+
 //go:embed web/*
 var webAssets embed.FS
 
@@ -70,6 +72,9 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 
 	// FFmpeg-cleaned stream for Jellyfin
 	mux.HandleFunc("/ffmpeg/", s.handleFFmpegRemux)
+
+	// Browser-compatible transcoded stream
+	mux.HandleFunc("/transcode/", s.handleTranscode)
 
 	// WebSocket for MSE push
 	mux.HandleFunc("/ws/", s.handleWebSocket)
@@ -285,8 +290,20 @@ func (s *Server) handleRawTS(w http.ResponseWriter, r *http.Request) {
 		default:
 		}
 
-		data, err := reader.ReadPacket()
+		data, err := reader.ReadPacketTimeout(rawTSReadTimeout)
 		if err != nil {
+			if err == multicast.ErrReadTimeout {
+				log.Printf("raw ts %s:%s:%d: no packets for %s, reconnecting", proto, host, port, rawTSReadTimeout)
+				newReader, err := multicast.NewReader(host, port, s.cfg.MulticastInterface, s.cfg.SocketBufferSize)
+				if err != nil {
+					log.Printf("raw ts %s:%s:%d: reconnect failed: %v", proto, host, port, err)
+					time.Sleep(time.Second)
+					continue
+				}
+				reader.Close()
+				reader = newReader
+				continue
+			}
 			log.Printf("raw ts %s:%s:%d: read error: %v", proto, host, port, err)
 			return
 		}
@@ -374,31 +391,30 @@ func validTSPacket(packet []byte) bool {
 	return true
 }
 
-func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, "/ffmpeg/")
+func parseStreamPath(path, prefix string) (string, string, int, error) {
+	path = strings.TrimPrefix(path, prefix)
 	parts := strings.SplitN(path, "/", 2)
 	if len(parts) < 2 {
-		http.Error(w, "invalid path, expected /ffmpeg/<proto>/<addr>:<port>", http.StatusBadRequest)
-		return
+		return "", "", 0, fmt.Errorf("invalid path")
 	}
 
 	proto := parts[0]
 	if proto != "udp" && proto != "rtp" {
-		http.Error(w, "invalid protocol, expected udp or rtp", http.StatusBadRequest)
-		return
+		return "", "", 0, fmt.Errorf("invalid protocol, expected udp or rtp")
 	}
 
 	host, portStr, err := net.SplitHostPort(parts[1])
 	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid address: %v", err), http.StatusBadRequest)
-		return
+		return "", "", 0, fmt.Errorf("invalid address: %w", err)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil {
-		http.Error(w, "invalid port", http.StatusBadRequest)
-		return
+		return "", "", 0, fmt.Errorf("invalid port")
 	}
+	return proto, host, port, nil
+}
 
+func (s *Server) streamFFmpeg(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string, args []string) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	clientID, ok := s.manager.RegisterRawHTTPClient(stream.RawHTTPClientInfo{
@@ -407,7 +423,7 @@ func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
 		Port:       port,
 		RemoteAddr: r.RemoteAddr,
 		UserAgent:  r.UserAgent(),
-		Endpoint:   "/ffmpeg",
+		Endpoint:   endpoint,
 	}, cancel)
 	if !ok {
 		http.Error(w, "too many clients", http.StatusServiceUnavailable)
@@ -416,25 +432,14 @@ func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
 	defer s.manager.UnregisterRawHTTPClient(clientID)
 
 	inputURL := fmt.Sprintf("http://127.0.0.1%s/ts/%s/%s:%d", localListenPort(s.cfg.HTTPListen), proto, host, port)
-	cmd := exec.CommandContext(ctx, s.cfg.FFmpegPath,
+	cmdArgs := append([]string{
 		"-hide_banner",
 		"-loglevel", "error",
 		"-analyzeduration", "1000000",
 		"-probesize", "1000000",
 		"-i", inputURL,
-		"-map", "0:v",
-		"-map", "0:a:0?",
-		"-c:v", "copy",
-		"-c:a", "aac",
-		"-b:a", "192k",
-		"-ac", "2",
-		"-c:s", "copy",
-		"-f", "mpegts",
-		"-fflags", "+genpts",
-		"-movflags", "+faststart",
-		"-copyts",
-		"pipe:1",
-	)
+	}, args...)
+	cmd := exec.CommandContext(ctx, s.cfg.FFmpegPath, cmdArgs...)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -480,6 +485,53 @@ func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
+	proto, host, port, err := parseStreamPath(r.URL.Path, "/ffmpeg/")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	s.streamFFmpeg(w, r, proto, host, port, "/ffmpeg", []string{
+		"-map", "0:v",
+		"-map", "0:a:0?",
+		"-c:v", "copy",
+		"-c:a", "aac",
+		"-b:a", "192k",
+		"-ac", "2",
+		"-c:s", "copy",
+		"-f", "mpegts",
+		"-fflags", "+genpts",
+		"-movflags", "+faststart",
+		"-copyts",
+		"pipe:1",
+	})
+}
+
+func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
+	proto, host, port, err := parseStreamPath(r.URL.Path, "/transcode/")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	s.streamFFmpeg(w, r, proto, host, port, "/transcode", []string{
+		"-map", "0:v:0?",
+		"-map", "0:a:0?",
+		"-c:v", "libx264",
+		"-preset", "veryfast",
+		"-tune", "zerolatency",
+		"-vf", "scale=min(1920\\,iw):-2",
+		"-pix_fmt", "yuv420p",
+		"-c:a", "aac",
+		"-b:a", "128k",
+		"-ac", "2",
+		"-f", "mpegts",
+		"-fflags", "+genpts",
+		"pipe:1",
+	})
 }
 
 func localListenPort(listen string) string {
