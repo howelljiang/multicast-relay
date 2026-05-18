@@ -1,12 +1,16 @@
 package multicast
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"syscall"
+	"time"
 )
 
 const ipMulticastAll = 49
+
+var ErrReadTimeout = errors.New("multicast read timeout")
 
 // Reader reads MPEG-TS packets from a UDP multicast group.
 type Reader struct {
@@ -62,6 +66,22 @@ func (r *Reader) ReadPacket() ([]byte, error) {
 	// Return a copy so the caller owns the data
 	data := make([]byte, n)
 	copy(data, r.buf[:n])
+	return data, nil
+}
+
+// ReadPacketTimeout reads one UDP datagram payload with a read timeout.
+func (r *Reader) ReadPacketTimeout(timeout time.Duration) ([]byte, error) {
+	if err := r.conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return nil, fmt.Errorf("set read deadline: %w", err)
+	}
+	data, err := r.ReadPacket()
+	if err != nil {
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, ErrReadTimeout
+		}
+		return nil, err
+	}
 	return data, nil
 }
 
