@@ -32,13 +32,15 @@ type RawHTTPClientStatus struct {
 	RemoteAddr  string    `json:"remoteAddr"`
 	UserAgent   string    `json:"userAgent"`
 	StartTime   time.Time `json:"startTime"`
+	LastActive  time.Time `json:"lastActive"`
 	BytesSent   uint64    `json:"bytesSent"`
 	Endpoint    string    `json:"endpoint"`
 }
 
 type rawHTTPClient struct {
 	RawHTTPClientStatus
-	cancel context.CancelFunc
+	lastActiveUnix int64
+	cancel         context.CancelFunc
 }
 
 // Manager maintains the global registry of active streams.
@@ -68,6 +70,7 @@ func (m *Manager) RegisterRawHTTPClient(info RawHTTPClientInfo, cancel context.C
 	}
 
 	id := generateRawClientID()
+	now := time.Now()
 	status := RawHTTPClientStatus{
 		ID:         id,
 		Proto:      info.Proto,
@@ -76,12 +79,13 @@ func (m *Manager) RegisterRawHTTPClient(info RawHTTPClientInfo, cancel context.C
 		Stream:     config.StreamKey(info.Proto, info.Addr, fmt.Sprintf("%d", info.Port)),
 		RemoteAddr: info.RemoteAddr,
 		UserAgent:  info.UserAgent,
-		StartTime:  time.Now(),
+		StartTime:  now,
+		LastActive: now,
 		Endpoint:   info.Endpoint,
 	}
 
 	m.rawMu.Lock()
-	m.rawClients[id] = &rawHTTPClient{RawHTTPClientStatus: status, cancel: cancel}
+	m.rawClients[id] = &rawHTTPClient{RawHTTPClientStatus: status, lastActiveUnix: now.UnixNano(), cancel: cancel}
 	m.rawMu.Unlock()
 	atomic.AddInt32(&m.rawHTTPClients, 1)
 
@@ -99,6 +103,9 @@ func (m *Manager) AddRawHTTPClientBytes(id string, n int) {
 	if client == nil {
 		return
 	}
+	now := time.Now()
+	atomic.StoreInt64(&client.lastActiveUnix, now.UnixNano())
+	client.LastActive = now
 	atomic.AddUint64(&client.BytesSent, uint64(n))
 }
 
@@ -123,12 +130,32 @@ func (m *Manager) RawHTTPClients() []RawHTTPClientStatus {
 	for _, client := range m.rawClients {
 		status := client.RawHTTPClientStatus
 		status.BytesSent = atomic.LoadUint64(&client.BytesSent)
+		status.LastActive = time.Unix(0, atomic.LoadInt64(&client.lastActiveUnix))
 		result = append(result, status)
 	}
 	m.rawMu.RUnlock()
 
 	m.fillChannelNames(result)
 	return result
+}
+
+// CancelIdleRawHTTPClients disconnects raw HTTP clients that have not sent data recently.
+func (m *Manager) CancelIdleRawHTTPClients(timeout time.Duration) {
+	cutoff := time.Now().Add(-timeout).UnixNano()
+	var stale []*rawHTTPClient
+
+	m.rawMu.RLock()
+	for _, client := range m.rawClients {
+		if atomic.LoadInt64(&client.lastActiveUnix) < cutoff {
+			stale = append(stale, client)
+		}
+	}
+	m.rawMu.RUnlock()
+
+	for _, client := range stale {
+		log.Printf("raw http client idle for %s, disconnecting: %s %s", timeout, client.ID, client.Stream)
+		client.cancel()
+	}
 }
 
 func (m *Manager) fillChannelNames(clients []RawHTTPClientStatus) {

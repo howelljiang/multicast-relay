@@ -23,7 +23,10 @@ import (
 	"multicast-relay/internal/stream"
 )
 
-const rawTSReadTimeout = 10 * time.Second
+const (
+	rawTSReadTimeout     = 10 * time.Second
+	rawHTTPClientTimeout = 30 * time.Second
+)
 
 //go:embed web/*
 var webAssets embed.FS
@@ -105,12 +108,22 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 	mux.HandleFunc("/api/sniff/templates", s.handleAPISniffTemplates)
 	mux.HandleFunc("/api/sniff/generate", s.handleAPISniffGenerate)
 
+	go s.cleanupIdleRawHTTPClients()
+
 	s.http = &http.Server{
 		Addr:    cfg.HTTPListen,
 		Handler: withCORS(withLogging(mux)),
 	}
 
 	return s, nil
+}
+
+func (s *Server) cleanupIdleRawHTTPClients() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		s.manager.CancelIdleRawHTTPClients(rawHTTPClientTimeout)
+	}
 }
 
 // ListenAndServe starts the HTTP server.
