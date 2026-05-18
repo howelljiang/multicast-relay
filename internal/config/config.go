@@ -155,6 +155,11 @@ func (c *Config) Validate() error {
 }
 
 type playlistJSON struct {
+	CategoryList []struct {
+		CategoryID   string `json:"categoryId"`
+		CategoryName string `json:"categoryName"`
+		OriginalID   string `json:"originalId"`
+	} `json:"categoryList"`
 	ChannelList []struct {
 		ChannelID    string `json:"channelId"`
 		ChannelName  string `json:"channelName"`
@@ -162,7 +167,7 @@ type playlistJSON struct {
 		PlayURLBak   string `json:"playUrlBak"`
 		LogoImg      string `json:"logoImg"`
 		Callsign     string `json:"callsign"`
-		Category     string `json:"category"`
+		CategoryID   string `json:"categoryId"`
 		CategoryName string `json:"categoryName"`
 		ClassName    string `json:"className"`
 		GroupName    string `json:"groupName"`
@@ -183,6 +188,20 @@ func LoadPlaylistJSON(path string) ([]ChannelMapping, error) {
 		return nil, fmt.Errorf("parse playlist_json: %w", err)
 	}
 
+	categoryNames := make(map[string]string)
+	for _, category := range playlist.CategoryList {
+		name := strings.TrimSpace(category.CategoryName)
+		if name == "" {
+			continue
+		}
+		for _, id := range []string{category.CategoryID, category.OriginalID} {
+			id = strings.TrimSpace(id)
+			if id != "" {
+				categoryNames[id] = name
+			}
+		}
+	}
+
 	channels := make([]ChannelMapping, 0, len(playlist.ChannelList))
 	seen := make(map[string]bool)
 	for _, item := range playlist.ChannelList {
@@ -199,15 +218,36 @@ func LoadPlaylistJSON(path string) ([]ChannelMapping, error) {
 			continue
 		}
 		seen[key] = true
+		category := firstNonEmpty(item.CategoryName, item.ClassName, item.GroupName)
+		if category == "" {
+			category = mapCategoryIDs(item.CategoryID, categoryNames)
+		}
 		channels = append(channels, ChannelMapping{
 			ID:       strings.TrimSpace(item.ChannelID),
 			Name:     name,
 			URL:      url,
 			Logo:     firstNonEmpty(item.LogoImg, item.Callsign),
-			Category: firstNonEmpty(item.Category, item.CategoryName, item.ClassName, item.GroupName),
+			Category: category,
 		})
 	}
 	return channels, nil
+}
+
+func mapCategoryIDs(value string, names map[string]string) string {
+	parts := strings.FieldsFunc(value, func(r rune) bool {
+		return r == '|' || r == ',' || r == ';'
+	})
+	result := make([]string, 0, len(parts))
+	seen := make(map[string]bool)
+	for _, part := range parts {
+		name := names[strings.TrimSpace(part)]
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		result = append(result, name)
+	}
+	return strings.Join(result, " / ")
 }
 
 func firstNonEmpty(values ...string) string {
@@ -284,6 +324,8 @@ type epgProgram struct {
 	ChannelID string `json:"channelId"`
 	Name      string `json:"name"`
 	Explain   string `json:"explain"`
+	BeginTime string `json:"beginTime"`
+	EndTime   string `json:"endTime"`
 	FullTime  string `json:"fullTime"`
 	Duration  string `json:"duration"`
 }
@@ -459,8 +501,62 @@ func programmeTimeRange(item epgProgram) (time.Time, time.Time, int64, bool) {
 		return time.Time{}, time.Time{}, 0, false
 	}
 	start := time.Unix(startUnix, 0)
+	if begin, ok := clockFromHHMMSS(item.BeginTime); ok {
+		start = alignEPGClock(start, begin)
+	}
 	stop := start.Add(time.Duration(duration) * time.Second)
+	if end, ok := clockFromHHMMSS(item.EndTime); ok {
+		alignedStop := alignEPGClock(stop, end)
+		if alignedStop.After(start) {
+			stop = alignedStop
+		} else if alignedStop.Add(24 * time.Hour).After(start) {
+			stop = alignedStop.Add(24 * time.Hour)
+		}
+	}
 	return start, stop, duration, true
+}
+
+func clockFromHHMMSS(value string) (time.Duration, bool) {
+	if len(value) < 4 {
+		return 0, false
+	}
+	hour, err := strconv.Atoi(value[0:2])
+	if err != nil || hour < 0 || hour > 23 {
+		return 0, false
+	}
+	minute, err := strconv.Atoi(value[2:4])
+	if err != nil || minute < 0 || minute > 59 {
+		return 0, false
+	}
+	second := 0
+	if len(value) >= 6 {
+		var err error
+		second, err = strconv.Atoi(value[4:6])
+		if err != nil || second < 0 || second > 59 {
+			return 0, false
+		}
+	}
+	return time.Duration(hour)*time.Hour + time.Duration(minute)*time.Minute + time.Duration(second)*time.Second, true
+}
+
+func alignEPGClock(reference time.Time, clock time.Duration) time.Time {
+	base := time.Date(reference.Year(), reference.Month(), reference.Day(), 0, 0, 0, 0, time.Local).Add(clock)
+	best := base
+	bestDelta := absDuration(reference.Sub(base))
+	for _, candidate := range []time.Time{base.Add(-24 * time.Hour), base.Add(24 * time.Hour)} {
+		if delta := absDuration(reference.Sub(candidate)); delta < bestDelta {
+			best = candidate
+			bestDelta = delta
+		}
+	}
+	return best
+}
+
+func absDuration(value time.Duration) time.Duration {
+	if value < 0 {
+		return -value
+	}
+	return value
 }
 
 func xmltvTime(t time.Time) string {

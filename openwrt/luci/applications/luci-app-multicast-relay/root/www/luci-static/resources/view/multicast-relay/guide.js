@@ -1,6 +1,13 @@
 'use strict';
 'require view';
 'require rpc';
+'require ui';
+
+var callStats = rpc.declare({
+	object: 'luci.multicast-relay',
+	method: 'stats',
+	expect: { '': {} }
+});
 
 var callGuide = rpc.declare({
 	object: 'luci.multicast-relay',
@@ -52,8 +59,142 @@ function renderIcon(logo) {
 		return null;
 	return E('img', {
 		'src': logo,
-		'style': 'max-width: 42px; max-height: 28px; object-fit: contain; margin-right: 6px; vertical-align: middle;'
+		'style': 'max-width: 86px; max-height: 56px; object-fit: contain; margin-bottom: 6px;'
 	});
+}
+
+function relayBase(stats) {
+	var listen = (stats && stats.listenAddr) || '0.0.0.0:8088';
+	var port = '8088';
+	var idx = listen.lastIndexOf(':');
+	if (idx >= 0 && listen.slice(idx + 1))
+		port = listen.slice(idx + 1);
+	return 'http://%s:%s'.format(window.location.hostname, port);
+}
+
+function relayURL(ch, stats) {
+	if (ch.id)
+		return '%s/channel/%s'.format(relayBase(stats), encodeURIComponent(ch.id));
+	try {
+		var u = new URL(ch.url || '');
+		var proto = u.protocol.replace(':', '');
+		if (proto != 'udp' && proto != 'rtp')
+			return '';
+		return '%s/%s/%s'.format(relayBase(stats), proto, u.host);
+	} catch (e) {
+		return '';
+	}
+}
+
+function writeClipboard(text) {
+	if (navigator.clipboard && navigator.clipboard.writeText)
+		return navigator.clipboard.writeText(text);
+
+	var ta = document.createElement('textarea');
+	ta.value = text;
+	ta.style.position = 'fixed';
+	ta.style.opacity = '0';
+	document.body.appendChild(ta);
+	ta.focus();
+	ta.select();
+	var ok = document.execCommand('copy');
+	document.body.removeChild(ta);
+	return ok ? Promise.resolve() : Promise.reject(new Error(_('Copy failed')));
+}
+
+function copyRelayURL(ch, stats) {
+	var url = relayURL(ch, stats);
+	if (!url) {
+		ui.addNotification(null, E('p', [ _('No relay URL available for this channel.') ]), 'error');
+		return;
+	}
+	return writeClipboard(url).then(function() {
+		ui.addNotification(null, E('p', [ _('Relay URL copied: %s').format(url) ]), 'info');
+	}).catch(function(err) {
+		ui.addNotification(null, E('p', [ err.message || err ]), 'error');
+	});
+}
+
+function playRelayURL(ch, stats) {
+	var url = relayURL(ch, stats);
+	if (!url) {
+		ui.addNotification(null, E('p', [ _('No relay URL available for this channel.') ]), 'error');
+		return;
+	}
+	window.open(url, '_blank', 'noopener');
+}
+
+function showChannelSchedule(ch, centerDate) {
+	var dates = [];
+	for (var offset = -3; offset <= 3; offset++)
+		dates.push(addDays(centerDate, offset));
+
+	return Promise.all(dates.map(function(date) {
+		return callGuide(date).then(function(guide) {
+			return { date: date, guide: guide || {} };
+		});
+	})).then(function(results) {
+		var rows = [ E('tr', [
+			E('th', [ _('Date') ]),
+			E('th', [ _('Time') ]),
+			E('th', [ _('Program') ])
+		]) ];
+		var count = 0;
+
+		results.forEach(function(result) {
+			(result.guide.channels || []).forEach(function(channel) {
+				if ((ch.id && channel.id != ch.id) || (!ch.id && channel.url != ch.url))
+					return;
+				(channel.programs || []).forEach(function(program) {
+					count++;
+					rows.push(E('tr', [
+						E('td', [ result.date ]),
+						E('td', [ '%s - %s'.format(formatTime(program.start), formatTime(program.stop)) ]),
+						E('td', [ program.title || '-' ])
+					]));
+				});
+			});
+		});
+
+		var content = count ? E('div', { 'style': 'max-height: 70vh; overflow: auto;' }, [
+			E('table', { 'class': 'table' }, rows)
+		]) : E('p', [ E('em', [ _('No guide data available.') ]) ]);
+
+		ui.showModal(_('Program list - %s').format(ch.name || ch.id || '-'), [
+			E('p', [ _('Showing programs from %s to %s.').format(dates[0], dates[dates.length - 1]) ]),
+			content,
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, [ _('Close') ])
+			])
+		]);
+	}).catch(function(err) {
+		ui.addNotification(null, E('p', [ err.message || err ]), 'error');
+	});
+}
+
+function renderName(ch, stats, date) {
+	var copyButton = E('button', {
+		'class': 'btn cbi-button cbi-button-neutral',
+		'style': 'padding: 2px 6px;',
+		'disabled': relayURL(ch, stats) ? null : 'disabled',
+		'click': function() { return copyRelayURL(ch, stats); }
+	}, [ _('Copy URL') ]);
+	var playButton = E('button', {
+		'class': 'btn cbi-button cbi-button-apply',
+		'style': 'padding: 2px 6px;',
+		'disabled': relayURL(ch, stats) ? null : 'disabled',
+		'click': function() { return playRelayURL(ch, stats); }
+	}, [ _('Play Now') ]);
+	var nameButton = E('button', {
+		'class': 'btn cbi-button cbi-button-neutral',
+		'style': 'padding: 2px 6px; font-weight: 600;',
+		'click': function() { return showChannelSchedule(ch, date); }
+	}, [ ch.name || ch.id || '-' ]);
+	return E('div', { 'style': 'display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap;' }, [
+		nameButton,
+		copyButton,
+		playButton
+	]);
 }
 
 function programHour(program) {
@@ -105,7 +246,7 @@ function renderNavigation(date) {
 	]);
 }
 
-function renderGuide(guide) {
+function renderGuide(guide, stats, date) {
 	var channels = guide.channels || [];
 	if (!channels.length)
 		return E('p', [ E('em', [ _('No guide data available.') ]) ]);
@@ -126,8 +267,11 @@ function renderGuide(guide) {
 				buckets[hour].push(program);
 		});
 
-		var channelCell = [ renderIcon(ch.logo), E('span', [ ch.name || ch.id || '-' ]) ];
-		var cells = [ E('td', { 'style': 'position: sticky; left: 0; background: inherit; z-index: 1;' }, channelCell) ];
+		var channelCell = E('div', { 'style': 'display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 240px; text-align: center;' }, [
+			renderIcon(ch.logo),
+			renderName(ch, stats, date)
+		]);
+		var cells = [ E('td', { 'style': 'position: sticky; left: 0; background: inherit; z-index: 1; min-width: 260px; vertical-align: top;' }, [ channelCell ]) ];
 		for (var h = 0; h < 24; h++) {
 			cells.push(E('td', { 'style': 'vertical-align: top; min-width: 160px;' },
 				buckets[h].length ? buckets[h].map(renderProgram) : [ E('span', { 'class': 'hide-open' }, [ '-' ]) ]));
@@ -145,15 +289,17 @@ function renderGuide(guide) {
 
 return view.extend({
 	load: function() {
-		return callGuide(selectedDate());
+		return Promise.all([ callGuide(selectedDate()), callStats() ]);
 	},
 
-	render: function(guide) {
-		var date = (guide && guide.date) || selectedDate();
+	render: function(data) {
+		var guide = data[0] || {};
+		var stats = data[1] || {};
+		var date = guide.date || selectedDate();
 		return E('div', {}, [
 			E('h2', [ _('IPTV Multicast Relay - Program Guide') ]),
 			renderNavigation(date),
-			renderGuide(guide || {})
+			renderGuide(guide, stats, date)
 		]);
 	},
 

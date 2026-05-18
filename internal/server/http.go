@@ -54,6 +54,7 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("/channel/", s.handleChannelURL)
 	mux.Handle("/", http.FileServer(http.FS(webFS)))
 
 	// udpxy-style stream URLs
@@ -116,6 +117,51 @@ func (s *Server) ListenAndServe() error {
 // Shutdown gracefully stops the server.
 func (s *Server) Shutdown(ctx context.Context) error {
 	return s.http.Shutdown(ctx)
+}
+
+func (s *Server) findChannelByID(id string) (apiChannel, bool) {
+	for _, ch := range s.apiChannels() {
+		if ch.ID == id {
+			return ch, true
+		}
+	}
+	return apiChannel{}, false
+}
+
+func (s *Server) handleChannelURL(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/channel/")
+	if id == "" || strings.Contains(id, "/") {
+		http.Error(w, "invalid channel id", http.StatusBadRequest)
+		return
+	}
+	ch, ok := s.findChannelByID(id)
+	if !ok {
+		http.Error(w, "channel not found", http.StatusNotFound)
+		return
+	}
+	proto, host, port, err := config.ParseStreamURL(ch.URL)
+	if err != nil {
+		http.Error(w, "invalid channel url", http.StatusBadRequest)
+		return
+	}
+	if r.URL.Query().Get("mode") == "hls" {
+		http.Redirect(w, r, fmt.Sprintf("/hls/%s/%s:%s/index.m3u8", proto, host, port), http.StatusFound)
+		return
+	}
+	accept := r.Header.Get("Accept")
+	isBrowser := strings.Contains(accept, "text/html")
+	isVLC := strings.Contains(r.UserAgent(), "VLC") || strings.Contains(r.UserAgent(), "Lavf")
+	if !isBrowser && (isVLC || accept == "" || strings.Contains(accept, "*/*")) {
+		http.Redirect(w, r, fmt.Sprintf("/ts/%s/%s:%s", proto, host, port), http.StatusFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	playerHTML, err := webAssets.ReadFile("web/index.html")
+	if err != nil {
+		http.Error(w, "player page not found", http.StatusNotFound)
+		return
+	}
+	w.Write(playerHTML)
 }
 
 // handleStreamURL handles /udp/<addr>:<port> and /rtp/<addr>:<port> requests.
@@ -940,6 +986,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
+		"serviceRunning":      true,
 		"activeStreams":       len(streams),
 		"totalBytes":          totalBytes,
 		"totalClients":        totalClients,

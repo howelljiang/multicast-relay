@@ -61,6 +61,15 @@ safe_arg() {
 	return 0
 }
 
+service_stopped_stats() {
+	local listen status
+	listen="$(uci -q get multicast-relay.main.http_listen)"
+	listen="${listen:-0.0.0.0:8088}"
+	status="stopped"
+	/etc/init.d/multicast-relay status >/dev/null 2>&1 && status="running"
+	printf '{"serviceRunning":false,"serviceStatus":"%s","listenAddr":"%s","error":"backend unavailable"}\n' "$status" "$(json_escape "$listen")"
+}
+
 case "$1" in
 	list)
 		cat <<'JSON'
@@ -87,7 +96,7 @@ JSON
 	call)
 		case "$2" in
 			stats)
-				call_get '/api/stats' || json_error 'failed to load stats'
+				call_get '/api/stats' || service_stopped_stats
 				;;
 			streams)
 				call_get_array streams '/api/streams' || json_error 'failed to load streams'
