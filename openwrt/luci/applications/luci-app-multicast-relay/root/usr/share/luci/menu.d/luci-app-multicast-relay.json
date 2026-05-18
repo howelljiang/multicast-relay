@@ -26,5 +26,29 @@
       "type": "view",
       "path": "multicast-relay/settings"
     }
+  },
+  "admin/services/multicast_relay/channels": {
+    "title": "Channels",
+    "order": 30,
+    "action": {
+      "type": "view",
+      "path": "multicast-relay/channels"
+    }
+  },
+  "admin/services/multicast_relay/guide": {
+    "title": "Program Guide",
+    "order": 40,
+    "action": {
+      "type": "view",
+      "path": "multicast-relay/guide"
+    }
+  },
+  "admin/services/multicast_relay/sniff": {
+    "title": "Sniff",
+    "order": 50,
+    "action": {
+      "type": "view",
+      "path": "multicast-relay/sniff"
+    }
   }
 }

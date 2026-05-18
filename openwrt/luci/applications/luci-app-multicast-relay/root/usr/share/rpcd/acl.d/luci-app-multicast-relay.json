@@ -7,6 +7,12 @@
           "stats",
           "streams",
           "clients",
+          "channels",
+          "guide",
+          "sniff_status",
+          "sniff_candidates",
+          "sniff_candidate",
+          "sniff_templates",
           "refresh_status"
         ],
         "uci": [ "get" ]
@@ -17,7 +23,11 @@
       "ubus": {
         "luci.multicast-relay": [
           "refresh",
-          "kick_client"
+          "kick_client",
+          "sniff_start",
+          "sniff_stop",
+          "sniff_confirm",
+          "sniff_generate"
         ],
         "uci": [ "add", "apply", "confirm", "delete", "order", "set" ]
       },

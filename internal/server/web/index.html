@@ -14,17 +14,25 @@
       <input type="text" id="url-input" placeholder="udp://239.1.1.1:5000" autocomplete="off">
       <button id="btn-play-url">Play</button>
     </div>
+    <div id="channel-filters">
+      <select id="category-filter"></select>
+      <input type="search" id="channel-search" placeholder="Search channel" autocomplete="off">
+    </div>
     <ul id="channel-list"></ul>
   </aside>
   <main id="player-area">
     <div id="video-container">
-      <video id="video" autoplay playsinline muted></video>
+      <video id="video" autoplay playsinline controls></video>
       <div id="loading" style="display:none">Connecting...</div>
       <div id="stream-info"></div>
     </div>
     <div id="controls">
       <span id="status">Waiting for stream...</span>
       <span id="stats"></span>
+    </div>
+    <div id="epg-panel">
+      <div id="epg-title">Program Guide</div>
+      <div id="epg-timeline"></div>
     </div>
   </main>
 </div>

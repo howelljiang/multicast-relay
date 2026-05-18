@@ -12,6 +12,7 @@ import (
 	"multicast-relay/internal/config"
 	"multicast-relay/internal/refresh"
 	"multicast-relay/internal/server"
+	"multicast-relay/internal/sniff"
 	"multicast-relay/internal/stream"
 )
 
@@ -45,14 +46,30 @@ func main() {
 	// Create stream manager
 	manager := stream.NewManager(cfg)
 	refresher := refresh.New(cfg)
+	sniffer := sniff.NewManager(sniff.Config{
+		Enabled:        cfg.SniffEnabled,
+		Interface:      cfg.SniffInterface,
+		OutputDir:      cfg.SniffOutputDir,
+		SampleDir:      cfg.SniffSampleDir,
+		MaxBodyBytes:   cfg.SniffMaxBodyBytes,
+		RetentionHours: cfg.SniffRetentionHours,
+	})
+	if err := sniffer.Load(); err != nil {
+		log.Printf("WARNING: failed to load sniff state: %v", err)
+	}
 
 	// Create HTTP server with all handlers (includes embedded web player)
-	srv, err := server.New(cfg, manager, refresher)
+	srv, err := server.New(cfg, manager, refresher, sniffer)
 	if err != nil {
 		log.Fatalf("create server: %v", err)
 	}
 
 	refresher.Start(rootCtx)
+	if cfg.SniffEnabled {
+		if err := sniffer.Start(rootCtx); err != nil {
+			log.Printf("WARNING: failed to start sniffer: %v", err)
+		}
+	}
 
 	// Start HTTP server
 	go func() {
@@ -68,6 +85,7 @@ func main() {
 
 	log.Printf("received signal %v, shutting down...", sig)
 	stopRefresh()
+	sniffer.Stop()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

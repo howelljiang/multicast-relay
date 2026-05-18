@@ -2,6 +2,7 @@ package refresh
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -33,14 +34,19 @@ type Status struct {
 
 // Refresher runs external scripts to update playlist and EPG JSON files.
 type Refresher struct {
-	cfg *config.Config
-	mu  sync.Mutex
-	st  Status
+	cfg        *config.Config
+	statusPath string
+	mu         sync.Mutex
+	st         Status
 }
 
 // New creates a refresher for cfg.
 func New(cfg *config.Config) *Refresher {
-	return &Refresher{cfg: cfg}
+	r := &Refresher{cfg: cfg, statusPath: filepath.Join(cfg.EPGDir, "refresh-status.json")}
+	if err := r.loadStatus(); err != nil {
+		log.Printf("load refresh status: %v", err)
+	}
+	return r
 }
 
 // Start starts scheduled refreshes.
@@ -91,6 +97,9 @@ func (r *Refresher) RunOnce(ctx context.Context) Status {
 		r.mu.Lock()
 		r.st = st
 		r.mu.Unlock()
+		if err := r.saveStatus(st); err != nil {
+			log.Printf("save refresh status: %v", err)
+		}
 	}()
 
 	if err := os.MkdirAll(filepath.Dir(r.cfg.PlaylistJSON), 0755); err != nil {
@@ -147,6 +156,43 @@ func (r *Refresher) markStart() bool {
 	r.st.LastStart = time.Now()
 	r.st.LastError = ""
 	return true
+}
+
+func (r *Refresher) loadStatus() error {
+	data, err := os.ReadFile(r.statusPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var st Status
+	if err := json.Unmarshal(data, &st); err != nil {
+		return err
+	}
+	st.Running = false
+	r.st = st
+	return nil
+}
+
+func (r *Refresher) saveStatus(st Status) error {
+	st.Running = false
+	if err := os.MkdirAll(filepath.Dir(r.statusPath), 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := r.statusPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, r.statusPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func runScriptToFile(ctx context.Context, script string, args []string, path string, timeout time.Duration) error {

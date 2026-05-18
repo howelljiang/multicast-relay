@@ -10,12 +10,16 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"multicast-relay/internal/config"
 	"multicast-relay/internal/multicast"
 	"multicast-relay/internal/refresh"
+	"multicast-relay/internal/sniff"
 	"multicast-relay/internal/stream"
 )
 
@@ -28,14 +32,16 @@ type Server struct {
 	cfg       *config.Config
 	manager   *stream.Manager
 	refresher *refresh.Refresher
+	sniffer   *sniff.Manager
 }
 
 // New creates a new HTTP server with all routes configured.
-func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresher) (*Server, error) {
+func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresher, sniffer *sniff.Manager) (*Server, error) {
 	s := &Server{
 		cfg:       cfg,
 		manager:   manager,
 		refresher: refresher,
+		sniffer:   sniffer,
 	}
 
 	mux := http.NewServeMux()
@@ -48,6 +54,7 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("/channel/", s.handleChannelURL)
 	mux.Handle("/", http.FileServer(http.FS(webFS)))
 
 	// udpxy-style stream URLs
@@ -81,8 +88,17 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 	mux.HandleFunc("/api/stats", s.handleAPIStats)
 	mux.HandleFunc("/api/clients", s.handleAPIClients)
 	mux.HandleFunc("/api/clients/kick", s.handleAPIKickClient)
+	mux.HandleFunc("/api/channels", s.handleAPIChannels)
+	mux.HandleFunc("/api/guide", s.handleAPIGuide)
 	mux.HandleFunc("/api/refresh", s.handleAPIRefresh)
 	mux.HandleFunc("/api/refresh/status", s.handleAPIRefreshStatus)
+	mux.HandleFunc("/api/sniff/status", s.handleAPISniffStatus)
+	mux.HandleFunc("/api/sniff/start", s.handleAPISniffStart)
+	mux.HandleFunc("/api/sniff/stop", s.handleAPISniffStop)
+	mux.HandleFunc("/api/sniff/candidates", s.handleAPISniffCandidates)
+	mux.HandleFunc("/api/sniff/confirm", s.handleAPISniffConfirm)
+	mux.HandleFunc("/api/sniff/templates", s.handleAPISniffTemplates)
+	mux.HandleFunc("/api/sniff/generate", s.handleAPISniffGenerate)
 
 	s.http = &http.Server{
 		Addr:    cfg.HTTPListen,
@@ -101,6 +117,51 @@ func (s *Server) ListenAndServe() error {
 // Shutdown gracefully stops the server.
 func (s *Server) Shutdown(ctx context.Context) error {
 	return s.http.Shutdown(ctx)
+}
+
+func (s *Server) findChannelByID(id string) (apiChannel, bool) {
+	for _, ch := range s.apiChannels() {
+		if ch.ID == id {
+			return ch, true
+		}
+	}
+	return apiChannel{}, false
+}
+
+func (s *Server) handleChannelURL(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/channel/")
+	if id == "" || strings.Contains(id, "/") {
+		http.Error(w, "invalid channel id", http.StatusBadRequest)
+		return
+	}
+	ch, ok := s.findChannelByID(id)
+	if !ok {
+		http.Error(w, "channel not found", http.StatusNotFound)
+		return
+	}
+	proto, host, port, err := config.ParseStreamURL(ch.URL)
+	if err != nil {
+		http.Error(w, "invalid channel url", http.StatusBadRequest)
+		return
+	}
+	if r.URL.Query().Get("mode") == "hls" {
+		http.Redirect(w, r, fmt.Sprintf("/hls/%s/%s:%s/index.m3u8", proto, host, port), http.StatusFound)
+		return
+	}
+	accept := r.Header.Get("Accept")
+	isBrowser := strings.Contains(accept, "text/html")
+	isVLC := strings.Contains(r.UserAgent(), "VLC") || strings.Contains(r.UserAgent(), "Lavf")
+	if !isBrowser && (isVLC || accept == "" || strings.Contains(accept, "*/*")) {
+		http.Redirect(w, r, fmt.Sprintf("/ts/%s/%s:%s", proto, host, port), http.StatusFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	playerHTML, err := webAssets.ReadFile("web/index.html")
+	if err != nil {
+		http.Error(w, "player page not found", http.StatusNotFound)
+		return
+	}
+	w.Write(playerHTML)
 }
 
 // handleStreamURL handles /udp/<addr>:<port> and /rtp/<addr>:<port> requests.
@@ -619,6 +680,22 @@ func (s *Server) handleEPG(w http.ResponseWriter, r *http.Request) {
 	w.Write(xmltv)
 }
 
+type apiChannel struct {
+	Category string                `json:"category,omitempty"`
+	ID       string                `json:"id,omitempty"`
+	Logo     string                `json:"logo,omitempty"`
+	Name     string                `json:"name"`
+	URL      string                `json:"url"`
+	Programs []config.GuideProgram `json:"programs,omitempty"`
+}
+
+type apiGuide struct {
+	Date     string       `json:"date"`
+	Start    string       `json:"start"`
+	End      string       `json:"end"`
+	Channels []apiChannel `json:"channels"`
+}
+
 // handleAPIStreams returns active stream information as JSON.
 func (s *Server) handleAPIStreams(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -626,6 +703,97 @@ func (s *Server) handleAPIStreams(w http.ResponseWriter, r *http.Request) {
 
 	streams := s.manager.ActiveStreams()
 	json.NewEncoder(w).Encode(streams)
+}
+
+// handleAPIChannels returns configured channels as JSON.
+func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	channels := s.apiChannels()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	json.NewEncoder(w).Encode(channels)
+}
+
+// handleAPIGuide returns guide data grouped by channel for one local date.
+func (s *Server) handleAPIGuide(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	date := r.URL.Query().Get("date")
+	var day time.Time
+	var err error
+	if date == "" {
+		now := time.Now()
+		day = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		date = day.Format("2006-01-02")
+	} else {
+		day, err = time.ParseInLocation("2006-01-02", date, time.Local)
+		if err != nil {
+			http.Error(w, "invalid date", http.StatusBadRequest)
+			return
+		}
+	}
+	dayEnd := day.Add(24 * time.Hour)
+
+	channels := s.apiChannels()
+	if s.cfg.EPGDir != "" {
+		for i := range channels {
+			id := channels[i].ID
+			if id == "" || strings.ContainsAny(id, `/\\`) {
+				continue
+			}
+			programs, err := config.LoadGuidePrograms(filepath.Join(s.cfg.EPGDir, id+"_epg.json"), id, day, dayEnd)
+			if err != nil {
+				continue
+			}
+			channels[i].Programs = programs
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	json.NewEncoder(w).Encode(apiGuide{
+		Date:     date,
+		Start:    day.Format("2006-01-02"),
+		End:      dayEnd.Format("2006-01-02"),
+		Channels: channels,
+	})
+}
+
+func (s *Server) apiChannels() []apiChannel {
+	channels := s.cfg.Channels
+	if s.cfg.PlaylistJSON != "" {
+		loaded, err := config.LoadPlaylistJSON(s.cfg.PlaylistJSON)
+		if err != nil {
+			log.Printf("load playlist_json %s: %v", s.cfg.PlaylistJSON, err)
+		} else {
+			channels = loaded
+		}
+	}
+	result := make([]apiChannel, 0, len(channels))
+	for _, ch := range channels {
+		result = append(result, apiChannel{
+			Category: ch.Category,
+			ID:       ch.ID,
+			Logo:     ch.Logo,
+			Name:     ch.Name,
+			URL:      ch.URL,
+		})
+	}
+	sort.SliceStable(result, func(i, j int) bool {
+		if result[i].Category != result[j].Category {
+			return result[i].Category < result[j].Category
+		}
+		if result[i].Name != result[j].Name {
+			return result[i].Name < result[j].Name
+		}
+		return result[i].ID < result[j].ID
+	})
+	return result
 }
 
 // handleAPIClients returns raw HTTP streaming clients as JSON.
@@ -687,6 +855,122 @@ func (s *Server) handleAPIRefresh(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
+// handleAPISniffStatus returns the current HTTP sniffing status.
+func (s *Server) handleAPISniffStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.sniffer.Status())
+}
+
+func (s *Server) handleAPISniffStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := s.sniffer.Start(context.Background()); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (s *Server) handleAPISniffStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.sniffer.Stop()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAPISniffCandidates(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	id := r.URL.Query().Get("id")
+	w.Header().Set("Content-Type", "application/json")
+	if id != "" {
+		if !safeSniffID(id) {
+			http.Error(w, "invalid id", http.StatusBadRequest)
+			return
+		}
+		record, ok := s.sniffer.Candidate(id)
+		if !ok {
+			http.Error(w, "candidate not found", http.StatusNotFound)
+			return
+		}
+		json.NewEncoder(w).Encode(record)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{"candidates": s.sniffer.Candidates()})
+}
+
+func (s *Server) handleAPISniffConfirm(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req sniff.ConfirmRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if !safeSniffID(req.ID) {
+		http.Error(w, "invalid id", http.StatusBadRequest)
+		return
+	}
+	if err := s.sniffer.Confirm(req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAPISniffTemplates(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"templates": s.sniffer.Templates()})
+}
+
+func (s *Server) handleAPISniffGenerate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req sniff.GenerateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	result, err := s.sniffer.Generate(req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(result)
+}
+
+func safeSniffID(value string) bool {
+	if value == "" || len(value) > 128 {
+		return false
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // handleAPIStats returns global statistics.
 func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -702,6 +986,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
+		"serviceRunning":      true,
 		"activeStreams":       len(streams),
 		"totalBytes":          totalBytes,
 		"totalClients":        totalClients,

@@ -63,6 +63,26 @@ return view.extend({
 		o = s.option(form.Flag, 'refresh_on_start', _('Refresh On Start'));
 		o.default = o.disabled;
 
+		o = s.option(form.Flag, 'sniff_enabled', _('Enable HTTP Sniffing'), _('Listen on the IPTV LAN interface and collect cleartext HTTP candidates.'));
+		o.default = o.disabled;
+
+		o = s.option(form.Value, 'sniff_interface', _('Sniff Interface'), _('Interface to monitor, e.g. itv-lan, br-iptv, or eth1.'));
+		o.rmempty = true;
+
+		o = s.option(form.Value, 'sniff_output_dir', _('Sniff Output Directory'), _('Persistent directory for confirmed candidates and templates.'));
+		o.placeholder = '/etc/multicast-relay/sniff';
+
+		o = s.option(form.Value, 'sniff_sample_dir', _('Sniff Sample Directory'), _('Temporary directory for captured request/response samples.'));
+		o.placeholder = '/tmp/multicast-relay/sniff/samples';
+
+		o = s.option(form.Value, 'sniff_max_body_bytes', _('Sniff Max Body Bytes'), _('Maximum bytes saved from each HTTP body.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '1048576';
+
+		o = s.option(form.Value, 'sniff_retention_hours', _('Sniff Retention Hours'), _('How long temporary sniff samples should be retained.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '24';
+
 		return m.render();
 	}
 });

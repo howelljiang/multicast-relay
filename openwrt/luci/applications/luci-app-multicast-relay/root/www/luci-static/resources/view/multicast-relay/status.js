@@ -61,6 +61,39 @@ function formatDuration(startTime) {
 	return '%ds'.format(s);
 }
 
+function relayBase(stats) {
+	var listen = (stats && stats.listenAddr) || '0.0.0.0:8088';
+	var port = '8088';
+	var idx = listen.lastIndexOf(':');
+	if (idx >= 0 && listen.slice(idx + 1))
+		port = listen.slice(idx + 1);
+	return 'http://%s:%s'.format(window.location.hostname, port);
+}
+
+function writeClipboard(text) {
+	if (navigator.clipboard && navigator.clipboard.writeText)
+		return navigator.clipboard.writeText(text);
+
+	var ta = document.createElement('textarea');
+	ta.value = text;
+	ta.style.position = 'fixed';
+	ta.style.opacity = '0';
+	document.body.appendChild(ta);
+	ta.focus();
+	ta.select();
+	var ok = document.execCommand('copy');
+	document.body.removeChild(ta);
+	return ok ? Promise.resolve() : Promise.reject(new Error(_('Copy failed')));
+}
+
+function copyURL(url) {
+	return writeClipboard(url).then(function() {
+		ui.addNotification(null, E('p', [ _('URL copied: %s').format(url) ]), 'info');
+	}).catch(function(err) {
+		ui.addNotification(null, E('p', [ err.message || err ]), 'error');
+	});
+}
+
 function tableOrEmpty(rows, emptyText) {
 	if (!rows || !rows.length)
 		return E('p', [ E('em', [ emptyText ]) ]);
@@ -68,14 +101,43 @@ function tableOrEmpty(rows, emptyText) {
 }
 
 function renderSummary(stats) {
+	var rows = [
+		E('tr', [ E('th', [ _('Service') ]), E('td', [ stats.serviceRunning ? _('Running') : _('Stopped') ]) ]),
+		E('tr', [ E('th', [ _('Listen Address') ]), E('td', [ stats.listenAddr || '-' ]) ]),
+		E('tr', [ E('th', [ _('Multicast Interface') ]), E('td', [ stats.multicastInterface || _('<system default>') ]) ]),
+		E('tr', [ E('th', [ _('Raw HTTP Clients') ]), E('td', [ '%s / %s'.format(stats.rawHTTPClients || 0, stats.maxClients || 0) ]) ]),
+		E('tr', [ E('th', [ _('Shared Streams') ]), E('td', [ stats.activeStreams || 0 ]) ])
+	];
+	if (stats.error)
+		rows.push(E('tr', [ E('th', [ _('Error') ]), E('td', [ stats.error ]) ]));
+
 	return E('div', { 'class': 'cbi-section' }, [
 		E('h3', [ _('Service Status') ]),
-		E('table', { 'class': 'table' }, [
-			E('tr', [ E('th', [ _('Listen Address') ]), E('td', [ stats.listenAddr || '-' ]) ]),
-			E('tr', [ E('th', [ _('Multicast Interface') ]), E('td', [ stats.multicastInterface || _('<system default>') ]) ]),
-			E('tr', [ E('th', [ _('Raw HTTP Clients') ]), E('td', [ '%s / %s'.format(stats.rawHTTPClients || 0, stats.maxClients || 0) ]) ]),
-			E('tr', [ E('th', [ _('Shared Streams') ]), E('td', [ stats.activeStreams || 0 ]) ])
-		])
+		E('table', { 'class': 'table' }, rows)
+	]);
+}
+
+function renderServiceURLs(stats) {
+	var base = relayBase(stats);
+	var paths = [ 'playlist.m3u', 'playlist-jellyfin.m3u', 'playlist-jellyfin-remux.m3u', 'epg.xml' ];
+	var rows = [ E('tr', [ E('th', [ _('Service') ]), E('th', [ _('URL') ]), E('th', [ _('Action') ]) ]) ];
+
+	paths.forEach(function(path) {
+		var url = '%s/%s'.format(base, path);
+		var button = E('button', {
+			'class': 'btn cbi-button cbi-button-neutral',
+			'click': function() { return copyURL(url); }
+		}, [ _('Copy') ]);
+		rows.push(E('tr', [
+			E('td', [ path ]),
+			E('td', [ E('code', [ url ]) ]),
+			E('td', [ button ])
+		]));
+	});
+
+	return E('div', { 'class': 'cbi-section' }, [
+		E('h3', [ _('Service URLs') ]),
+		E('table', { 'class': 'table' }, rows)
 	]);
 }
 
@@ -189,6 +251,7 @@ return view.extend({
 		return E('div', {}, [
 			E('h2', [ _('IPTV Multicast Relay - Status') ]),
 			renderSummary(data[0] || {}),
+				renderServiceURLs(data[0] || {}),
 			renderRefreshStatus(data[3] || {}),
 			renderClients(data[1] || []),
 			renderStreams(data[2] || [])
