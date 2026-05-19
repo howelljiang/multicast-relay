@@ -60,6 +60,16 @@ function relayURL(ch, stats) {
 	}
 }
 
+function playerURL(ch) {
+	if (!ch.id)
+		return '';
+	return L.url('admin/services/multicast_relay/player') + '?channel=' + encodeURIComponent(ch.id);
+}
+
+function playURL(ch, stats) {
+	return window.location.protocol == 'https:' ? relayURL(ch, stats) : playerURL(ch) || relayURL(ch, stats);
+}
+
 function writeClipboard(text) {
 	if (navigator.clipboard && navigator.clipboard.writeText)
 		return navigator.clipboard.writeText(text);
@@ -90,9 +100,9 @@ function copyRelayURL(ch, stats) {
 }
 
 function playRelayURL(ch, stats) {
-	var url = relayURL(ch, stats);
+	var url = playURL(ch, stats);
 	if (!url) {
-		ui.addNotification(null, E('p', [ _('No relay URL available for this channel.') ]), 'error');
+		ui.addNotification(null, E('p', [ _('No playable URL available for this channel.') ]), 'error');
 		return;
 	}
 	window.open(url, 'multicast_relay_player', 'noopener');
@@ -108,7 +118,7 @@ function renderName(ch, stats) {
 	var playButton = E('button', {
 		'class': 'btn cbi-button cbi-button-apply',
 		'style': 'padding: 2px 6px;',
-		'disabled': relayURL(ch, stats) ? null : 'disabled',
+		'disabled': playURL(ch, stats) ? null : 'disabled',
 		'click': function() { return playRelayURL(ch, stats); }
 	}, [ _('Play Now') ]);
 	return E('div', { 'style': 'display: flex; align-items: center; gap: 10px; min-width: 260px;' }, [
