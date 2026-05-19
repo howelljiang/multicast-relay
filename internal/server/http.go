@@ -12,9 +12,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -92,13 +92,18 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 	// WebSocket for MSE push
 	mux.HandleFunc("/ws/", s.handleWebSocket)
 
+	// Browser compatibility HLS is a separate path so playlist-relative segments stay on the same profile.
+	mux.HandleFunc("/hls-compat/", s.handleHLSCompat)
+	mux.HandleFunc("/hls-fmp4/", s.handleHLSFMP4)
+
 	// HLS segment serving
 	mux.HandleFunc("/hls/", s.handleHLS)
 
 	// M3U playlist and XMLTV EPG
 	mux.HandleFunc("/playlist.m3u", s.handleM3U)
-	mux.HandleFunc("/playlist-jellyfin.m3u", s.handleJellyfinM3U)
-	mux.HandleFunc("/playlist-jellyfin-remux.m3u", s.handleJellyfinRemuxM3U)
+	mux.HandleFunc("/playlist-hls.m3u", s.handleHLSM3U)
+	mux.HandleFunc("/playlist-hls-compat.m3u", s.handleHLSCompatM3U)
+	mux.HandleFunc("/playlist-hls-fmp4.m3u", s.handleHLSFMP4M3U)
 	mux.HandleFunc("/epg.xml", s.handleEPG)
 
 	// API endpoints
@@ -650,77 +655,75 @@ func parseStreamPath(path, prefix string) (string, string, int, error) {
 	return proto, host, port, nil
 }
 
-func (s *Server) streamFFmpeg(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string, args []string) {
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	clientID, ok := s.manager.RegisterRawHTTPClient(stream.RawHTTPClientInfo{
-		Proto:      proto,
-		Addr:       host,
-		Port:       port,
-		RemoteAddr: r.RemoteAddr,
-		UserAgent:  r.UserAgent(),
-		Endpoint:   endpoint,
-	}, cancel)
-	if !ok {
-		http.Error(w, "too many clients", http.StatusServiceUnavailable)
-		return
+func (s *Server) ffmpegInputBaseURL(r *http.Request) string {
+	if s.cfg.FFmpegInputBaseURL != "" {
+		return strings.TrimRight(s.cfg.FFmpegInputBaseURL, "/")
 	}
-	defer s.manager.UnregisterRawHTTPClient(clientID)
-
-	inputURL := fmt.Sprintf("http://127.0.0.1%s/ts/%s/%s:%d", localListenPort(s.cfg.HTTPListen), proto, host, port)
-	cmdArgs := append([]string{
-		"-hide_banner",
-		"-loglevel", "error",
-		"-analyzeduration", "1000000",
-		"-probesize", "1000000",
-		"-i", inputURL,
-	}, args...)
-	cmd := exec.CommandContext(ctx, s.cfg.FFmpegPath, cmdArgs...)
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		http.Error(w, fmt.Sprintf("ffmpeg stdout: %v", err), http.StatusInternalServerError)
-		return
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
 	}
-	cmd.Stderr = log.Writer()
-	if err := cmd.Start(); err != nil {
-		http.Error(w, fmt.Sprintf("start ffmpeg: %v", err), http.StatusInternalServerError)
-		return
+	host := r.Host
+	if host == "" {
+		host = "127.0.0.1" + localListenPort(s.cfg.HTTPListen)
 	}
-	defer func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-	}()
+	return scheme + "://" + host
+}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
+func (s *Server) proxyFFmpegWorker(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string) {
+	s.proxyFFmpegWorkerPath(w, r, proto, host, port, endpoint, "", "")
+}
 
-	w.Header().Set("Content-Type", "video/mp2t")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := stdout.Read(buf)
-		if n > 0 {
-			n, writeErr := w.Write(buf[:n])
-			if writeErr != nil {
-				return
-			}
-			s.manager.AddRawHTTPClientBytes(clientID, n)
-			flusher.Flush()
-		}
-		if err != nil {
+func (s *Server) proxyFFmpegWorkerPath(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string, suffix string, forcedProfile string) {
+	workerBase := strings.TrimRight(s.cfg.FFmpegWorkerURL, "/")
+	if workerBase == "" {
+		if s.cfg.FFmpegFallbackDirect {
+			http.Redirect(w, r, fmt.Sprintf("/ts/%s/%s:%d", proto, host, port), http.StatusTemporaryRedirect)
 			return
 		}
+		http.Error(w, "ffmpeg worker not configured", http.StatusServiceUnavailable)
+		return
 	}
+
+	workerURL, err := url.Parse(workerBase)
+	if err != nil || workerURL.Scheme == "" || workerURL.Host == "" {
+		http.Error(w, "invalid ffmpeg worker url", http.StatusInternalServerError)
+		return
+	}
+	inputURL := fmt.Sprintf("%s/ts/%s/%s:%d", s.ffmpegInputBaseURL(r), proto, host, port)
+	targetPath := fmt.Sprintf("%s/%s/%s:%d", strings.TrimRight(endpoint, "/"), proto, host, port)
+	if suffix != "" {
+		targetPath += "/" + strings.TrimLeft(suffix, "/")
+	}
+	proxy := httputil.NewSingleHostReverseProxy(workerURL)
+	originalDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		originalDirector(req)
+		req.URL.Path = targetPath
+		query := url.Values{}
+		query.Set("input", inputURL)
+		if forcedProfile != "" {
+			query.Set("profile", forcedProfile)
+		} else if profile := r.URL.Query().Get("profile"); profile != "" {
+			query.Set("profile", profile)
+		}
+		req.URL.RawQuery = query.Encode()
+		req.Host = workerURL.Host
+		req.Header.Set("X-Forwarded-Host", r.Host)
+		req.Header.Set("X-Forwarded-Proto", "http")
+		if r.TLS != nil {
+			req.Header.Set("X-Forwarded-Proto", "https")
+		}
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
+		log.Printf("ffmpeg worker %s %s:%s:%d: %v", endpoint, proto, host, port, err)
+		if s.cfg.FFmpegFallbackDirect {
+			http.Redirect(w, r, fmt.Sprintf("/ts/%s/%s:%d", proto, host, port), http.StatusTemporaryRedirect)
+			return
+		}
+		http.Error(w, "ffmpeg worker unavailable", http.StatusBadGateway)
+	}
+	proxy.ServeHTTP(w, r)
 }
 
 func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
@@ -730,20 +733,7 @@ func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.streamFFmpeg(w, r, proto, host, port, "/ffmpeg", []string{
-		"-map", "0:v",
-		"-map", "0:a:0?",
-		"-c:v", "copy",
-		"-c:a", "aac",
-		"-b:a", "192k",
-		"-ac", "2",
-		"-c:s", "copy",
-		"-f", "mpegts",
-		"-fflags", "+genpts",
-		"-movflags", "+faststart",
-		"-copyts",
-		"pipe:1",
-	})
+	s.proxyFFmpegWorker(w, r, proto, host, port, "/ffmpeg")
 }
 
 func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
@@ -753,18 +743,7 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.streamFFmpeg(w, r, proto, host, port, "/transcode", []string{
-		"-map", "0:v:0?",
-		"-map", "0:a:0?",
-		"-c:v", "mpeg2video",
-		"-q:v", "4",
-		"-c:a", "mp2",
-		"-b:a", "128k",
-		"-ac", "2",
-		"-f", "mpegts",
-		"-fflags", "+genpts",
-		"pipe:1",
-	})
+	s.proxyFFmpegWorker(w, r, proto, host, port, "/transcode")
 }
 
 func localListenPort(listen string) string {
@@ -805,10 +784,22 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	handleWS(w, r, s.manager, s.cfg, proto, host, port)
 }
 
-// handleHLS serves LL-HLS playlist and segment files.
+// handleHLS serves HLS playlist and segment files.
 func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
-	// Parse URL: /hls/udp/239.1.1.1:5000/index.m3u8 or /hls/udp/239.1.1.1:5000/seg0_0.cmfv
-	path := strings.TrimPrefix(r.URL.Path, "/hls/")
+	s.handleHLSWithProfile(w, r, "/hls/", "")
+}
+
+func (s *Server) handleHLSCompat(w http.ResponseWriter, r *http.Request) {
+	s.handleHLSWithProfile(w, r, "/hls-compat/", "compat-1080p")
+}
+
+func (s *Server) handleHLSFMP4(w http.ResponseWriter, r *http.Request) {
+	s.handleHLSWithProfile(w, r, "/hls-fmp4/", "remux-fmp4")
+}
+
+func (s *Server) handleHLSWithProfile(w http.ResponseWriter, r *http.Request, prefix string, profile string) {
+	// Parse URL: /hls/udp/239.1.1.1:5000/index.m3u8 or /hls/udp/239.1.1.1:5000/seg0.ts
+	path := strings.TrimPrefix(r.URL.Path, prefix)
 	parts := strings.SplitN(path, "/", 2)
 	if len(parts) < 2 {
 		http.Error(w, "invalid path", http.StatusBadRequest)
@@ -816,9 +807,12 @@ func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proto := parts[0]
+	if proto != "udp" && proto != "rtp" {
+		http.Error(w, "invalid protocol, expected udp or rtp", http.StatusBadRequest)
+		return
+	}
 	addrPart := parts[1]
 
-	// addrPart could be "239.1.1.1:5000/index.m3u8" or "239.1.1.1:5000/seg0_0.cmfv"
 	idx := strings.Index(addrPart, "/")
 	var hostPort, file string
 	if idx >= 0 {
@@ -833,21 +827,26 @@ func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("invalid address: %v", err), http.StatusBadRequest)
 		return
 	}
-	port, _ := strconv.Atoi(portStr)
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		http.Error(w, "invalid port", http.StatusBadRequest)
+		return
+	}
+	if s.cfg.FFmpegWorkerURL != "" {
+		s.proxyFFmpegWorkerPath(w, r, proto, host, port, "/hls", file, profile)
+		return
+	}
 
-	// Get or create the stream
 	st, err := s.manager.GetOrCreate(proto, host, port, s.cfg.MulticastInterface)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("stream error: %v", err), http.StatusInternalServerError)
 		return
 	}
 
-	// Check for blocking reload parameters (LL-HLS)
 	_ = r.URL.Query().Get("_HLS_msn")
 	_ = r.URL.Query().Get("_HLS_part")
 
 	if file == "" || file == "index.m3u8" {
-		// Serve playlist (block if needed for LL-HLS)
 		hls := st.HLSMuxer()
 		if hls == nil {
 			http.Error(w, "HLS not available", http.StatusServiceUnavailable)
@@ -856,7 +855,6 @@ func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
 
 		playlist := hls.Playlist()
 		if playlist == nil {
-			// Wait briefly for first fragment
 			select {
 			case <-hls.NotifyCh():
 				playlist = hls.Playlist()
@@ -876,7 +874,6 @@ func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Serve segment file
 	hls := st.HLSMuxer()
 	if hls == nil {
 		http.Error(w, "HLS not available", http.StatusServiceUnavailable)
@@ -892,14 +889,16 @@ func (s *Server) handleM3U(w http.ResponseWriter, r *http.Request) {
 	s.writeM3U(w, r, "")
 }
 
-// handleJellyfinM3U generates an M3U playlist with direct TS URLs for Jellyfin.
-func (s *Server) handleJellyfinM3U(w http.ResponseWriter, r *http.Request) {
-	s.writeM3U(w, r, "/ts")
+func (s *Server) handleHLSM3U(w http.ResponseWriter, r *http.Request) {
+	s.writeM3U(w, r, "/hls")
 }
 
-// handleJellyfinRemuxM3U generates an M3U playlist with FFmpeg-remuxed URLs for Jellyfin.
-func (s *Server) handleJellyfinRemuxM3U(w http.ResponseWriter, r *http.Request) {
-	s.writeM3U(w, r, "/ffmpeg")
+func (s *Server) handleHLSCompatM3U(w http.ResponseWriter, r *http.Request) {
+	s.writeM3U(w, r, "/hls-compat")
+}
+
+func (s *Server) handleHLSFMP4M3U(w http.ResponseWriter, r *http.Request) {
+	s.writeM3U(w, r, "/hls-fmp4")
 }
 
 func (s *Server) writeM3U(w http.ResponseWriter, r *http.Request, pathPrefix string) {
@@ -931,6 +930,9 @@ func (s *Server) writeM3U(w http.ResponseWriter, r *http.Request, pathPrefix str
 		extInf += fmt.Sprintf(" group-title=\"IPTV\",%s", ch.Name)
 
 		url := fmt.Sprintf("http://%s%s/%s/%s:%s", host, pathPrefix, proto, addr, port)
+		if pathPrefix == "/hls" || pathPrefix == "/hls-compat" || pathPrefix == "/hls-fmp4" {
+			url += "/index.m3u8"
+		}
 		if ch.ID != "" {
 			url += fmt.Sprintf("?channelId=%s", ch.ID)
 		}

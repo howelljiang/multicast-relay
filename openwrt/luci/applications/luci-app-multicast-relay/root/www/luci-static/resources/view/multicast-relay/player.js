@@ -3,8 +3,9 @@
 'require rpc';
 'require ui';
 
-var UI_VERSION = '2026-05-19-player-4';
+var UI_VERSION = '2026-05-19-player-8';
 var MPEGT_URL = 'https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js';
+var HLS_URL = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js';
 
 var callStats = rpc.declare({
 	object: 'luci.multicast-relay',
@@ -25,6 +26,7 @@ var callGuide = rpc.declare({
 	expect: { '': {} }
 });
 
+
 function relayBase(stats) {
 	var listen = (stats && stats.listenAddr) || '0.0.0.0:8088';
 	var port = '8088';
@@ -35,7 +37,11 @@ function relayBase(stats) {
 }
 
 function iconURL(logo, baseURL) {
-	if (!logo || logo.charAt(0) != '/')
+	if (!logo)
+		return logo;
+	if (logo.indexOf('/icon/') === 0)
+		return '/cgi-bin/multicast-relay-icon?id=' + encodeURIComponent(logo.slice(6));
+	if (logo.charAt(0) != '/')
 		return logo;
 	return baseURL + logo;
 }
@@ -85,22 +91,55 @@ function parseGuideDate(value) {
 	return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 0, 0, 0, 0);
 }
 
-function ensureMpegTS() {
-	if (window.mpegts)
-		return Promise.resolve(window.mpegts);
+function epgDateRange() {
+	var today = new Date();
+	var dates = [];
+	for (var offset = -3; offset <= 3; offset++)
+		dates.push(formatDate(addDays(today, offset)));
+	return dates;
+}
+
+function isTodayDate(date) {
+	return date === formatDate(new Date());
+}
+
+function dateLabel(date) {
+	var today = new Date();
+	var value = parseGuideDate(date);
+	var diff = Math.round((value.getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) / 86400000);
+	if (diff === -1)
+		return _('Yesterday');
+	if (diff === 0)
+		return _('Today');
+	if (diff === 1)
+		return _('Tomorrow');
+	return [ _('Sun'), _('Mon'), _('Tue'), _('Wed'), _('Thu'), _('Fri'), _('Sat') ][value.getDay()] + ' ' + String(value.getMonth() + 1).padStart(2, '0') + '/' + String(value.getDate()).padStart(2, '0');
+}
+
+function loadScript(globalName, src) {
+	if (window[globalName])
+		return Promise.resolve(window[globalName]);
 	return new Promise(function(resolve, reject) {
 		var script = document.createElement('script');
-		script.src = MPEGT_URL;
+		script.src = src;
 		script.async = true;
 		script.onload = function() {
-			if (window.mpegts)
-				resolve(window.mpegts);
+			if (window[globalName])
+				resolve(window[globalName]);
 			else
-				reject(new Error('mpegts.js loaded but unavailable'));
+				reject(new Error(src + ' loaded but unavailable'));
 		};
-		script.onerror = function() { reject(new Error('failed to load mpegts.js')); };
+		script.onerror = function() { reject(new Error('failed to load ' + src)); };
 		document.head.appendChild(script);
 	});
+}
+
+function ensureMpegTS() {
+	return loadScript('mpegts', MPEGT_URL);
+}
+
+function ensureHLS() {
+	return loadScript('Hls', HLS_URL);
 }
 
 function playerStyles() {
@@ -115,6 +154,9 @@ function playerStyles() {
 		'.mr-channel-controls{padding:12px;display:flex;gap:6px;border-bottom:1px solid var(--mr-border);}' +
 		'.mr-url-input{flex:1;min-width:0;padding:6px 10px;background:var(--mr-bg);border:1px solid var(--mr-border);border-radius:4px;color:var(--mr-text);font-size:12px;outline:none;}' +
 		'.mr-play-button{padding:6px 12px;background:var(--mr-accent);color:#fff;border:0;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap;}' +
+		'.mr-playback-controls{padding:0 12px 12px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--mr-border);font-size:12px;}' +
+		'.mr-playback-controls label{color:#8b949e;}' +
+		'.mr-playback-controls select{flex:1;padding:6px 10px;background:var(--mr-bg);border:1px solid var(--mr-border);border-radius:4px;color:var(--mr-text);font-size:12px;outline:none;}' +
 		'.mr-filters{padding:12px;display:flex;flex-direction:column;gap:6px;border-bottom:1px solid var(--mr-border);}' +
 		'.mr-filters select,.mr-filters input{width:100%;padding:6px 10px;background:var(--mr-bg);border:1px solid var(--mr-border);border-radius:4px;color:var(--mr-text);font-size:12px;outline:none;}' +
 		'.mr-channel-list{list-style:none;overflow-y:auto;flex:1;margin:0;padding:0;}' +
@@ -132,16 +174,20 @@ function playerStyles() {
 		'.mr-controls{padding:8px 16px;background:var(--mr-sidebar-bg);border-top:1px solid var(--mr-border);font-size:12px;display:flex;justify-content:space-between;gap:12px;}' +
 		'.mr-status{color:#8b949e;}' +
 		'.mr-stats{color:var(--mr-accent);font-family:monospace;}' +
-		'.mr-epg-panel{height:132px;background:var(--mr-sidebar-bg);border-top:1px solid var(--mr-border);padding:10px 14px;flex-shrink:0;}' +
-		'.mr-epg-title{color:var(--mr-accent);font-size:13px;font-weight:700;margin-bottom:8px;}' +
-		'.mr-epg-timeline{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;}' +
-		'.mr-epg-item{min-width:150px;max-width:190px;border:1px solid var(--mr-border);border-radius:6px;background:var(--mr-bg);padding:8px;font-size:12px;}' +
+		'.mr-epg-panel{height:204px;background:var(--mr-sidebar-bg);border-top:1px solid var(--mr-border);padding:10px 14px;flex-shrink:0;display:flex;flex-direction:column;gap:8px;}' +
+		'.mr-epg-header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;}' +
+		'.mr-epg-title{color:var(--mr-accent);font-size:13px;font-weight:700;flex:0 0 auto;}' +
+		'.mr-epg-days{display:flex;gap:6px;overflow-x:auto;flex:1;min-width:220px;padding-bottom:2px;}' +
+		'.mr-epg-day{border:1px solid var(--mr-border);border-radius:999px;background:var(--mr-bg);color:var(--mr-text);cursor:pointer;font-size:12px;padding:4px 9px;white-space:nowrap;}' +
+		'.mr-epg-day.active{border-color:var(--mr-accent);background:var(--mr-accent);color:#fff;}' +
+		'.mr-epg-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px;overflow-y:auto;padding-right:2px;}' +
+		'.mr-epg-item{border:1px solid var(--mr-border);border-radius:6px;background:var(--mr-bg);padding:8px;font-size:12px;min-width:0;}' +
 		'.mr-epg-item.past{opacity:.55;}' +
 		'.mr-epg-item.current{border-color:var(--mr-accent);background:rgba(88,166,255,.16);}' +
 		'.mr-epg-time{color:#8b949e;font-family:monospace;margin-bottom:5px;}' +
 		'.mr-epg-program-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
 		'.mr-epg-empty{color:#8b949e;font-size:12px;padding:8px 0;}' +
-		'@media (max-width:900px){.mr-player{height:auto;min-height:760px;flex-direction:column}.mr-player-sidebar{width:100%;max-height:42vh}.mr-channel-list{max-height:28vh}.mr-epg-panel{height:118px}}';
+		'@media (max-width:900px){.mr-player{height:auto;min-height:760px;flex-direction:column}.mr-player-sidebar{width:100%;max-height:42vh}.mr-channel-list{max-height:28vh}.mr-epg-panel{height:168px}}';
 }
 
 function Player(root, stats, channels) {
@@ -152,20 +198,31 @@ function Player(root, stats, channels) {
 	this.currentStream = null;
 	this.currentChannelKey = '';
 	this.player = null;
+	this.hlsPlayer = null;
 	this.statsTimer = null;
 	this.retryTimer = null;
 	this.retryCount = 0;
 	this.playSerial = 0;
+	this.activePlaybackMode = 'direct';
+	this.autoFallbackUsed = false;
 	this.stallTimer = null;
 	this.lastPlaybackTime = 0;
 	this.lastPlaybackProgressAt = Date.now();
 	this.lastConnectAt = 0;
 	this.isReconnecting = false;
 	this.firstFrameSeen = false;
+	this.lastResumeAttemptAt = 0;
+	this.mseErrorTimer = null;
 	this.startupGraceMS = 20000;
 	this.playbackStallMS = 18000;
 	this.stallConfirmMS = 12000;
+	this.pausedReconnectMS = 8000;
+	this.resumeAttemptMS = 3000;
+	this.fatalMSEReconnectMS = 1000;
 	this.teardownGraceMS = 400;
+	this.epgSelectedDate = formatDate(new Date());
+	this.epgGuideCache = {};
+	this.epgLoadingDate = '';
 	this.elements = {};
 }
 
@@ -182,6 +239,16 @@ Player.prototype.render = function() {
 			E('div', { 'class': 'mr-channel-controls' }, [
 				E('input', { 'class': 'mr-url-input', 'type': 'text', 'placeholder': 'udp://239.1.1.1:5000', 'autocomplete': 'off' }),
 				E('button', { 'class': 'mr-play-button' }, [ _('Play') ])
+			]),
+			E('div', { 'class': 'mr-playback-controls' }, [
+				E('label', [ _('Mode') ]),
+				E('select', {}, [
+					E('option', { 'value': 'auto' }, [ _('Auto') ]),
+					E('option', { 'value': 'hls' }, [ _('Best Compatibility') ]),
+					E('option', { 'value': 'direct' }, [ _('Low Latency') ]),
+					E('option', { 'value': 'remux' }, [ _('Remux') ]),
+					E('option', { 'value': 'transcode' }, [ _('Transcode') ])
+				])
 			]),
 			E('div', { 'class': 'mr-filters' }, [
 				E('select'),
@@ -200,8 +267,11 @@ Player.prototype.render = function() {
 				E('span', { 'class': 'mr-stats' })
 			]),
 			E('div', { 'class': 'mr-epg-panel' }, [
-				E('div', { 'class': 'mr-epg-title' }, [ _('Program Guide') ]),
-				E('div', { 'class': 'mr-epg-timeline' })
+				E('div', { 'class': 'mr-epg-header' }, [
+					E('div', { 'class': 'mr-epg-title' }, [ _('Program Guide') ]),
+					E('div', { 'class': 'mr-epg-days' })
+				]),
+				E('div', { 'class': 'mr-epg-list' })
 			])
 		])
 	]);
@@ -212,12 +282,14 @@ Player.prototype.render = function() {
 	this.elements.status = app.querySelector('.mr-status');
 	this.elements.streamInfo = app.querySelector('.mr-stream-info');
 	this.elements.urlInput = app.querySelector('.mr-url-input');
+	this.elements.playbackMode = app.querySelector('.mr-playback-controls select');
 	this.elements.stats = app.querySelector('.mr-stats');
 	this.elements.categoryFilter = app.querySelector('.mr-filters select');
 	this.elements.channelSearch = app.querySelector('.mr-filters input');
 	this.elements.channelList = app.querySelector('.mr-channel-list');
 	this.elements.epgTitle = app.querySelector('.mr-epg-title');
-	this.elements.epgTimeline = app.querySelector('.mr-epg-timeline');
+	this.elements.epgDays = app.querySelector('.mr-epg-days');
+	this.elements.epgList = app.querySelector('.mr-epg-list');
 	this.bindEvents();
 	this.updateCategoryFilter();
 	this.renderChannelList();
@@ -230,11 +302,7 @@ Player.prototype.bindEvents = function() {
 		console.error('video error:', self.playbackDiagnostics());
 		if (!self.currentStream)
 			return;
-		if (self.msSincePlaybackProgress() > self.reconnectThreshold()) {
-			self.reconnect(self.currentStream, 'video playback error');
-			return;
-		}
-		self.el('status').textContent = _('Video warning, monitoring playback...');
+		self.scheduleFatalReconnect(self.currentStream, 'video media error');
 	});
 	this.el('video').addEventListener('stalled', function() {
 		if (!self.currentStream || self.stallTimer)
@@ -273,6 +341,10 @@ Player.prototype.bindEvents = function() {
 	});
 	this.el('categoryFilter').addEventListener('change', function() { self.renderChannelList(); });
 	this.el('channelSearch').addEventListener('input', function() { self.renderChannelList(); });
+	this.el('playbackMode').addEventListener('change', function() {
+		if (self.currentStream)
+			self.playStream(self.currentStream, false);
+	});
 };
 
 Player.prototype.getChannelByID = function(id) {
@@ -324,12 +396,56 @@ Player.prototype.directTSURL = function(stream) {
 	return this.relayBaseURL + '/ts/' + stream.proto + '/' + stream.addr + ':' + stream.port;
 };
 
+Player.prototype.hlsURL = function(stream) {
+	return this.relayBaseURL + '/hls/' + stream.proto + '/' + stream.addr + ':' + stream.port + '/index.m3u8';
+};
+
+Player.prototype.remuxURL = function(stream) {
+	return this.relayBaseURL + '/ffmpeg/' + stream.proto + '/' + stream.addr + ':' + stream.port;
+};
+
+Player.prototype.transcodeURL = function(stream) {
+	return this.relayBaseURL + '/transcode/' + stream.proto + '/' + stream.addr + ':' + stream.port;
+};
+
+Player.prototype.nativeHlsSupported = function() {
+	var video = this.el('video');
+	return video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('application/x-mpegURL');
+};
+
+Player.prototype.selectedPlaybackMode = function() {
+	return this.el('playbackMode') ? this.el('playbackMode').value : 'auto';
+};
+
+Player.prototype.initialPlaybackMode = function() {
+	var mode = this.selectedPlaybackMode();
+	if (mode === 'direct' || mode === 'remux' || mode === 'transcode')
+		return mode;
+	return 'hls';
+};
+
+Player.prototype.usesHLS = function() {
+	return this.activePlaybackMode === 'hls';
+};
+
 Player.prototype.playbackURL = function(stream) {
+	if (this.activePlaybackMode === 'hls')
+		return this.hlsURL(stream);
+	if (this.activePlaybackMode === 'remux')
+		return this.remuxURL(stream);
+	if (this.activePlaybackMode === 'transcode')
+		return this.transcodeURL(stream);
 	return this.directTSURL(stream);
 };
 
 Player.prototype.playbackLabel = function() {
-	return 'direct MPEG-TS';
+	if (this.activePlaybackMode === 'hls')
+		return _('HLS');
+	if (this.activePlaybackMode === 'remux')
+		return _('remuxed MPEG-TS');
+	if (this.activePlaybackMode === 'transcode')
+		return _('transcoded MPEG-TS');
+	return _('direct MPEG-TS');
 };
 
 Player.prototype.setActiveChannel = function() {
@@ -442,86 +558,100 @@ Player.prototype.updatePageURL = function(stream) {
 	window.history.replaceState(null, '', url.toString());
 };
 
-Player.prototype.setEPGMessage = function(message) {
-	var timeline = this.el('epgTimeline');
-	timeline.textContent = '';
-	timeline.appendChild(E('div', { 'class': 'mr-epg-empty' }, [ message ]));
+Player.prototype.renderEPGDays = function() {
+	var self = this;
+	var days = this.el('epgDays');
+	days.textContent = '';
+	epgDateRange().forEach(function(date) {
+		var button = E('button', {
+			'class': 'mr-epg-day' + (date === self.epgSelectedDate ? ' active' : ''),
+			'type': 'button',
+			'click': function() {
+				if (self.epgSelectedDate === date)
+					return;
+				self.epgSelectedDate = date;
+				self.renderEPGDays();
+				self.loadEPG();
+			}
+		}, [ dateLabel(date) ]);
+		days.appendChild(button);
+	});
 };
 
-Player.prototype.renderEPGPrograms = function(channel, guides) {
-	var self = this;
-	var programs = [];
-	(guides || []).forEach(function(guide) {
-		var guideChannel = (guide.channels || []).find(function(ch) {
-			return (channel.id && ch.id === channel.id) || streamKey(getStreamFromURL(ch.url || '')) === self.currentChannelKey;
-		});
-		if (!guideChannel || !guideChannel.programs)
-			return;
-		var day = parseGuideDate(guide.date || guide.start);
-		programs = programs.concat(guideChannel.programs.map(function(program) {
-			return {
-				title: program.title || '-',
-				start: program.start,
-				stop: program.stop,
-				startTime: programTime(day, program.start),
-				stopTime: programTime(day, program.stop)
-			};
-		}));
-	});
-	if (!programs.length) {
-		this.setEPGMessage(_('No guide data for this channel'));
-		return;
-	}
-	var now = Date.now();
-	var normalized = programs.filter(function(program) {
+Player.prototype.setEPGMessage = function(message) {
+	var list = this.el('epgList');
+	list.textContent = '';
+	list.appendChild(E('div', { 'class': 'mr-epg-empty' }, [ message ]));
+};
+
+Player.prototype.renderEPGPrograms = function(channel, guide, date) {
+	var guideChannel = ((guide && guide.channels) || []).find(function(ch) {
+		return (channel.id && ch.id === channel.id) || streamKey(getStreamFromURL(ch.url || '')) === this.currentChannelKey;
+	}, this);
+	var day = parseGuideDate(date);
+	var programs = ((guideChannel && guideChannel.programs) || []).map(function(program) {
+		return {
+			title: program.title || '-',
+			start: program.start,
+			stop: program.stop,
+			startTime: programTime(day, program.start),
+			stopTime: programTime(day, program.stop)
+		};
+	}).filter(function(program) {
 		return program.startTime;
 	}).sort(function(a, b) {
 		return a.startTime.getTime() - b.startTime.getTime();
 	});
-	var currentIndex = normalized.findIndex(function(program) {
-		return program.startTime.getTime() <= now && (!program.stopTime || program.stopTime.getTime() > now);
-	});
-	if (currentIndex < 0) {
-		currentIndex = normalized.findIndex(function(program) { return program.startTime.getTime() > now; });
-		if (currentIndex < 0)
-			currentIndex = normalized.length - 1;
+
+	if (!programs.length) {
+		this.setEPGMessage(_('No guide data for this channel on selected day'));
+		return;
 	}
-	var start = Math.max(0, currentIndex - 2);
-	var end = Math.min(normalized.length, start + 10);
-	start = Math.max(0, end - 10);
-	var timeline = this.el('epgTimeline');
-	timeline.textContent = '';
-	normalized.slice(start, end).forEach(function(program, idx) {
-		var actualIndex = start + idx;
+
+	var now = Date.now();
+	var today = isTodayDate(date);
+	var list = this.el('epgList');
+	list.textContent = '';
+	programs.forEach(function(program) {
 		var item = E('div', { 'class': 'mr-epg-item' }, [
 			E('div', { 'class': 'mr-epg-time' }, [ formatTime(program.start) + ' - ' + formatTime(program.stop) ]),
 			E('div', { 'class': 'mr-epg-program-title' }, [ program.title ])
 		]);
-		if (actualIndex === currentIndex)
+		if (today && program.startTime.getTime() <= now && (!program.stopTime || program.stopTime.getTime() > now))
 			item.classList.add('current');
-		if (program.startTime.getTime() < now && actualIndex !== currentIndex)
+		if (today && program.stopTime && program.stopTime.getTime() < now)
 			item.classList.add('past');
-		timeline.appendChild(item);
+		list.appendChild(item);
 	});
 };
 
 Player.prototype.loadEPG = function() {
 	var self = this;
 	var channel = this.currentChannel();
+	this.renderEPGDays();
 	if (!channel) {
+		this.el('epgTitle').textContent = _('Program Guide');
 		this.setEPGMessage(_('No channel selected'));
 		return;
 	}
+	var date = this.epgSelectedDate || formatDate(new Date());
+	this.epgSelectedDate = date;
 	this.el('epgTitle').textContent = _('Program Guide') + ' - ' + (channel.name || channel.id || this.currentChannelKey);
+	if (this.epgGuideCache[date]) {
+		this.renderEPGPrograms(channel, this.epgGuideCache[date], date);
+		return;
+	}
+	this.epgLoadingDate = date;
 	this.setEPGMessage(_('Loading guide...'));
-	var today = new Date();
-	var dates = [ formatDate(addDays(today, -1)), formatDate(today), formatDate(addDays(today, 1)) ];
-	Promise.all(dates.map(function(date) { return callGuide(date); }))
-		.then(function(guides) { self.renderEPGPrograms(channel, guides); })
-		.catch(function(err) {
-			console.warn(err);
+	callGuide(date).then(function(guide) {
+		self.epgGuideCache[date] = guide || {};
+		if (self.epgLoadingDate === date && self.epgSelectedDate === date)
+			self.renderEPGPrograms(channel, self.epgGuideCache[date], date);
+	}).catch(function(err) {
+		console.warn(err);
+		if (self.epgLoadingDate === date && self.epgSelectedDate === date)
 			self.setEPGMessage(_('Guide unavailable'));
-		});
+	});
 };
 
 Player.prototype.clearStallTimer = function() {
@@ -529,6 +659,47 @@ Player.prototype.clearStallTimer = function() {
 		window.clearTimeout(this.stallTimer);
 		this.stallTimer = null;
 	}
+};
+
+Player.prototype.clearMSEErrorTimer = function() {
+	if (this.mseErrorTimer) {
+		window.clearTimeout(this.mseErrorTimer);
+		this.mseErrorTimer = null;
+	}
+};
+
+Player.prototype.scheduleFatalReconnect = function(stream, reason) {
+	var self = this;
+	if (!stream || this.retryTimer || this.isReconnecting || this.mseErrorTimer)
+		return;
+	if (this.selectedPlaybackMode() === 'auto' && this.activePlaybackMode !== 'hls' && !this.autoFallbackUsed) {
+		this.autoFallbackUsed = true;
+		this.el('status').textContent = reason + ', switching to HLS...';
+		this.mseErrorTimer = window.setTimeout(function() {
+			self.mseErrorTimer = null;
+			self.reconnect(stream, reason, 'hls');
+		}, this.fatalMSEReconnectMS);
+		return;
+	}
+	this.el('status').textContent = reason + ', rebuilding player...';
+	this.mseErrorTimer = window.setTimeout(function() {
+		self.mseErrorTimer = null;
+		self.reconnect(stream, reason);
+	}, this.fatalMSEReconnectMS);
+};
+
+Player.prototype.tryResumePlayback = function(reason) {
+	var video = this.el('video');
+	var now = Date.now();
+	if (!this.currentStream || !video.paused || this.isReconnecting)
+		return;
+	if (now - this.lastResumeAttemptAt < this.resumeAttemptMS)
+		return;
+	this.lastResumeAttemptAt = now;
+	this.el('status').textContent = reason + ', trying to resume playback...';
+	var playPromise = video.play();
+	if (playPromise)
+		playPromise.catch(function(err) { console.warn('resume playback failed:', err); });
 };
 
 Player.prototype.markPlaybackProgress = function() {
@@ -559,8 +730,18 @@ Player.prototype.reconnectThreshold = function() {
 	return this.firstFrameSeen ? this.playbackStallMS : this.startupGraceMS;
 };
 
+Player.prototype.standalonePlayerURL = function(stream) {
+	return this.relayBaseURL + '/player?url=' + encodeURIComponent(streamKey(stream));
+};
+
 Player.prototype.playStream = function(stream, updateURL) {
+	if (window.location.protocol == 'https:') {
+		window.open(this.standalonePlayerURL(stream), 'multicast_relay_player', 'noopener');
+		return;
+	}
 	this.retryCount = 0;
+	this.autoFallbackUsed = false;
+	this.activePlaybackMode = this.initialPlaybackMode();
 	this.stop();
 	if (updateURL !== false)
 		this.updatePageURL(stream);
@@ -581,6 +762,7 @@ Player.prototype.playbackDiagnostics = function() {
 		height: video.videoHeight,
 		errorCode: err ? err.code : 0,
 		errorMessage: err ? err.message : '',
+		activePlaybackMode: this.activePlaybackMode,
 		retryCount: this.retryCount,
 		firstFrameSeen: this.firstFrameSeen,
 		msSinceProgress: this.msSincePlaybackProgress(),
@@ -590,12 +772,14 @@ Player.prototype.playbackDiagnostics = function() {
 	};
 };
 
-Player.prototype.reconnect = function(stream, reason) {
+Player.prototype.reconnect = function(stream, reason, nextMode) {
 	var self = this;
 	var serial = this.playSerial;
 	if (!stream || this.retryTimer || this.isReconnecting)
 		return;
 	console.warn('reconnect:', reason, this.playbackDiagnostics());
+	if (nextMode)
+		this.activePlaybackMode = nextMode;
 	this.isReconnecting = true;
 	this.stopForReconnect();
 	this.retryCount++;
@@ -627,6 +811,11 @@ Player.prototype.stopForReconnect = function() {
 		this.statsTimer = null;
 	}
 	this.clearStallTimer();
+	this.clearMSEErrorTimer();
+	var oldHlsPlayer = this.hlsPlayer;
+	this.hlsPlayer = null;
+	if (oldHlsPlayer)
+		oldHlsPlayer.destroy();
 	var oldPlayer = this.player;
 	this.player = null;
 	if (oldPlayer) {
@@ -643,22 +832,84 @@ Player.prototype.stopForReconnect = function() {
 	this.el('stats').textContent = '';
 };
 
-Player.prototype.connect = function(stream) {
+Player.prototype.startStatsTimer = function() {
 	var self = this;
-	var serial = this.playSerial;
+	if (this.statsTimer)
+		window.clearInterval(this.statsTimer);
+	this.statsTimer = window.setInterval(function() { self.updateStats(); }, 500);
+};
+
+Player.prototype.connectHLS = function(stream, serial) {
+	var self = this;
 	var video = this.el('video');
-	this.lastPlaybackTime = 0;
-	this.lastPlaybackProgressAt = Date.now();
-	this.lastConnectAt = Date.now();
-	this.firstFrameSeen = false;
-	this.isReconnecting = false;
-	this.currentStream = stream;
-	this.currentChannelKey = streamKey(stream);
-	this.setActiveChannel();
-	this.loadEPG();
-	this.el('streamInfo').textContent = stream.proto.toUpperCase() + ' ' + stream.addr + ':' + stream.port;
-	this.el('status').textContent = _('Connecting to direct MPEG-TS...');
-	this.el('loading').style.display = 'block';
+	var url = this.hlsURL(stream);
+	if (this.nativeHlsSupported()) {
+		video.src = url;
+		var nativePromise = video.play();
+		if (nativePromise)
+			nativePromise.catch(function(err) {
+				if (serial !== self.playSerial)
+					return;
+				console.warn('hls playback start failed:', err, self.playbackDiagnostics());
+				self.el('status').textContent = _('HLS playback failed: %s').format(err && err.message ? err.message : err);
+			});
+		this.startStatsTimer();
+		return;
+	}
+	ensureHLS().then(function(Hls) {
+		if (serial !== self.playSerial)
+			return;
+		if (!Hls.isSupported()) {
+			if (self.selectedPlaybackMode() === 'auto') {
+				self.reconnect(stream, 'HLS not supported', 'direct');
+				return;
+			}
+			self.el('status').textContent = _('This browser does not support HLS playback');
+			return;
+		}
+		self.hlsPlayer = new Hls({
+			enableWorker: true,
+			liveSyncDurationCount: 3,
+			liveMaxLatencyDurationCount: 6
+		});
+		self.hlsPlayer.on(Hls.Events.ERROR, function(event, data) {
+			if (serial !== self.playSerial)
+				return;
+			console.error('hls error:', data, self.playbackDiagnostics());
+			if (data && data.fatal) {
+				if (self.selectedPlaybackMode() === 'auto') {
+					self.reconnect(stream, 'fatal HLS error', 'direct');
+					return;
+				}
+				self.el('status').textContent = _('Fatal HLS error');
+				return;
+			}
+			self.el('status').textContent = _('HLS warning, monitoring playback...');
+		});
+		self.hlsPlayer.loadSource(url);
+		self.hlsPlayer.attachMedia(video);
+		self.hlsPlayer.on(Hls.Events.MANIFEST_PARSED, function() {
+			if (serial !== self.playSerial)
+				return;
+			var playPromise = video.play();
+			if (playPromise)
+				playPromise.catch(function(err) {
+					if (serial !== self.playSerial)
+						return;
+					console.warn('hls playback start failed:', err, self.playbackDiagnostics());
+					self.el('status').textContent = _('HLS playback failed: %s').format(err && err.message ? err.message : err);
+				});
+		});
+		self.startStatsTimer();
+	}).catch(function(err) {
+		console.warn(err);
+		self.el('status').textContent = err.message || _('hls.js failed to load');
+	});
+};
+
+Player.prototype.connectMpegTS = function(stream, serial) {
+	var self = this;
+	var video = this.el('video');
 	ensureMpegTS().then(function(mpegts) {
 		if (serial !== self.playSerial)
 			return;
@@ -681,13 +932,19 @@ Player.prototype.connect = function(stream) {
 			if (serial !== self.playSerial)
 				return;
 			console.error('mpegts error:', type, detail, info, self.playbackDiagnostics());
-			if (String(type).indexOf('Network') < 0) {
+			var typeText = String(type || '');
+			var detailText = String(detail || '');
+			if (video.error || typeText.indexOf('Media') >= 0 || detailText.indexOf('MediaMSEError') >= 0) {
+				self.scheduleFatalReconnect(stream, 'fatal media buffer error');
+				return;
+			}
+			if (typeText.indexOf('Network') < 0) {
 				self.el('status').textContent = 'Playback warning: ' + type + ' / ' + detail;
 				return;
 			}
 			self.el('status').textContent = _('Network warning, monitoring playback...');
-				if (self.msSincePlaybackProgress() > self.reconnectThreshold())
-					self.reconnect(stream, 'mpegts network error: ' + detail);
+			if (self.msSincePlaybackProgress() > self.reconnectThreshold())
+				self.reconnect(stream, 'mpegts network error: ' + detail);
 		});
 		self.player.on(mpegts.Events.LOADING_COMPLETE, function() {
 			if (serial !== self.playSerial)
@@ -700,7 +957,7 @@ Player.prototype.connect = function(stream) {
 		video.addEventListener('playing', function() {
 			self.retryCount = 0;
 			self.el('loading').style.display = 'none';
-			self.el('status').textContent = _('Playing direct MPEG-TS');
+			self.el('status').textContent = _('Playing %s').format(self.playbackLabel());
 		}, { once: true });
 		self.player.attachMediaElement(video);
 		self.player.load();
@@ -719,11 +976,32 @@ Player.prototype.connect = function(stream) {
 				self.reconnect(stream, 'playback source failed: ' + errName);
 			});
 		}
-		self.statsTimer = window.setInterval(function() { self.updateStats(); }, 500);
+		self.startStatsTimer();
 	}).catch(function(err) {
 		console.warn(err);
 		self.el('status').textContent = err.message || _('mpegts.js failed to load');
 	});
+};
+
+Player.prototype.connect = function(stream) {
+	var serial = this.playSerial;
+	this.lastPlaybackTime = 0;
+	this.lastPlaybackProgressAt = Date.now();
+	this.lastConnectAt = Date.now();
+	this.firstFrameSeen = false;
+	this.isReconnecting = false;
+	this.currentStream = stream;
+	this.currentChannelKey = streamKey(stream);
+	this.setActiveChannel();
+	this.loadEPG();
+	this.el('streamInfo').textContent = stream.proto.toUpperCase() + ' ' + stream.addr + ':' + stream.port;
+	this.el('status').textContent = _('Connecting to %s...').format(this.playbackLabel());
+	this.el('loading').style.display = 'block';
+	if (this.usesHLS()) {
+		this.connectHLS(stream, serial);
+		return;
+	}
+	this.connectMpegTS(stream, serial);
 };
 
 Player.prototype.updateStats = function() {
@@ -738,7 +1016,11 @@ Player.prototype.updateStats = function() {
 		this.firstFrameSeen = true;
 		this.el('loading').style.display = 'none';
 	}
-	if (this.currentStream && msSinceProgress > this.reconnectThreshold())
+	if (this.currentStream && !this.usesHLS() && video.paused && !video.ended && msSinceProgress > this.resumeAttemptMS)
+		this.tryResumePlayback('Playback paused');
+	if (this.currentStream && !this.usesHLS() && video.paused && !video.ended && msSinceProgress > this.pausedReconnectMS)
+		this.reconnect(this.currentStream, 'playback remained paused');
+	else if (this.currentStream && msSinceProgress > this.reconnectThreshold())
 		this.reconnect(this.currentStream, 'playback stopped progressing');
 	else if (this.currentStream && !this.firstFrameSeen && Date.now() - this.lastConnectAt > 5000)
 		this.el('status').textContent = _('Waiting for first frames...');

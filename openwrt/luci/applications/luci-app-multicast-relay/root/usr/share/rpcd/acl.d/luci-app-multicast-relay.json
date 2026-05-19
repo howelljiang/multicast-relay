@@ -3,6 +3,7 @@
     "description": "IPTV Multicast Relay status page access",
     "read": {
       "ubus": {
+        "file": [ "list", "stat" ],
         "luci.multicast-relay": [
           "stats",
           "streams",
@@ -21,6 +22,7 @@
     },
     "write": {
       "ubus": {
+        "file": [ "mkdir" ],
         "luci.multicast-relay": [
           "refresh",
           "kick_client",

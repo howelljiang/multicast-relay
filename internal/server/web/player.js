@@ -12,12 +12,17 @@ const categoryFilter = document.getElementById('category-filter');
 const channelSearch = document.getElementById('channel-search');
 const playbackMode = document.getElementById('playback-mode');
 const epgTitle = document.getElementById('epg-title');
-const epgTimeline = document.getElementById('epg-timeline');
+const epgDays = document.getElementById('epg-days');
+const epgList = document.getElementById('epg-list');
 
 let currentStream = null;
 let currentChannelKey = '';
 let channels = [];
+let epgSelectedDate = formatDate(new Date());
+let epgGuideCache = {};
+let epgLoadingDate = '';
 let player = null;
+let hlsPlayer = null;
 let statsTimer = null;
 let retryTimer = null;
 let retryCount = 0;
@@ -168,65 +173,85 @@ function currentChannel() {
   return null;
 }
 
+function epgDateRange() {
+  const today = new Date();
+  const dates = [];
+  for (let offset = -3; offset <= 3; offset++) dates.push(formatDate(addDays(today, offset)));
+  return dates;
+}
+
+function isTodayDate(date) {
+  return date === formatDate(new Date());
+}
+
+function dateLabel(date) {
+  const today = new Date();
+  const value = parseGuideDate(date);
+  const diff = Math.round((value.getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) / 86400000);
+  if (diff === -1) return 'Yesterday';
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Tomorrow';
+  return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][value.getDay()] + ' ' + String(value.getMonth() + 1).padStart(2, '0') + '/' + String(value.getDate()).padStart(2, '0');
+}
+
+function renderEPGDays() {
+  epgDays.textContent = '';
+  epgDateRange().forEach(function(date) {
+    const button = document.createElement('button');
+    button.className = 'epg-day';
+    if (date === epgSelectedDate) button.classList.add('active');
+    button.type = 'button';
+    button.textContent = dateLabel(date);
+    button.addEventListener('click', function() {
+      if (epgSelectedDate === date) return;
+      epgSelectedDate = date;
+      renderEPGDays();
+      loadEPG();
+    });
+    epgDays.appendChild(button);
+  });
+}
+
 function setEPGMessage(message) {
-  epgTimeline.textContent = '';
+  epgList.textContent = '';
   const item = document.createElement('div');
   item.className = 'epg-empty';
   item.textContent = message;
-  epgTimeline.appendChild(item);
+  epgList.appendChild(item);
 }
 
-function renderEPGPrograms(channel, guides) {
-  let programs = [];
-  (guides || []).forEach(function(guide) {
-    const guideChannel = (guide.channels || []).find(function(ch) {
-      return (channel.id && ch.id === channel.id) || streamKey(getStreamFromURL(ch.url || '')) === currentChannelKey;
-    });
-    if (!guideChannel || !guideChannel.programs) return;
-    const day = parseGuideDate(guide.date || guide.start);
-    programs = programs.concat(guideChannel.programs.map(function(program) {
-      return {
-        title: program.title || '-',
-        start: program.start,
-        stop: program.stop,
-        startTime: programTime(day, program.start),
-        stopTime: programTime(day, program.stop)
-      };
-    }));
+function renderEPGPrograms(channel, guide, date) {
+  const guideChannel = ((guide && guide.channels) || []).find(function(ch) {
+    return (channel.id && ch.id === channel.id) || streamKey(getStreamFromURL(ch.url || '')) === currentChannelKey;
   });
-
-  if (!programs.length) {
-    setEPGMessage('No guide data for this channel');
-    return;
-  }
-
-  const now = Date.now();
-  const normalized = programs.filter(function(program) {
+  const day = parseGuideDate(date);
+  const programs = ((guideChannel && guideChannel.programs) || []).map(function(program) {
+    return {
+      title: program.title || '-',
+      start: program.start,
+      stop: program.stop,
+      startTime: programTime(day, program.start),
+      stopTime: programTime(day, program.stop)
+    };
+  }).filter(function(program) {
     return program.startTime;
   }).sort(function(a, b) {
     return a.startTime.getTime() - b.startTime.getTime();
   });
 
-  let currentIndex = normalized.findIndex(function(program) {
-    return program.startTime.getTime() <= now && (!program.stopTime || program.stopTime.getTime() > now);
-  });
-  if (currentIndex < 0) {
-    currentIndex = normalized.findIndex(function(program) {
-      return program.startTime.getTime() > now;
-    });
-    if (currentIndex < 0) currentIndex = normalized.length - 1;
+  if (!programs.length) {
+    setEPGMessage('No guide data for this channel on selected day');
+    return;
   }
 
-  let start = Math.max(0, currentIndex - 2);
-  let end = Math.min(normalized.length, start + 10);
-  start = Math.max(0, end - 10);
-  epgTimeline.textContent = '';
-  normalized.slice(start, end).forEach(function(program, idx) {
-    const actualIndex = start + idx;
+  const now = Date.now();
+  const today = isTodayDate(date);
+  epgList.textContent = '';
+  programs.forEach(function(program) {
     const item = document.createElement('div');
     item.className = 'epg-item';
-    if (actualIndex === currentIndex) item.classList.add('current');
-    if (program.startTime.getTime() < now && actualIndex !== currentIndex) item.classList.add('past');
+    if (today && program.startTime.getTime() <= now && (!program.stopTime || program.stopTime.getTime() > now)) item.classList.add('current');
+    if (today && program.stopTime && program.stopTime.getTime() < now) item.classList.add('past');
 
     const time = document.createElement('div');
     time.className = 'epg-time';
@@ -237,31 +262,39 @@ function renderEPGPrograms(channel, guides) {
     title.className = 'epg-program-title';
     title.textContent = program.title;
     item.appendChild(title);
-    epgTimeline.appendChild(item);
+    epgList.appendChild(item);
   });
 }
 
 function loadEPG() {
   const channel = currentChannel();
+  renderEPGDays();
   if (!channel) {
+    epgTitle.textContent = 'Program Guide';
     setEPGMessage('No channel selected');
     return;
   }
+  const date = epgSelectedDate || formatDate(new Date());
+  epgSelectedDate = date;
   epgTitle.textContent = 'Program Guide - ' + (channel.name || channel.id || currentChannelKey);
+  if (epgGuideCache[date]) {
+    renderEPGPrograms(channel, epgGuideCache[date], date);
+    return;
+  }
+  epgLoadingDate = date;
   setEPGMessage('Loading guide...');
-  const today = new Date();
-  const dates = [ formatDate(addDays(today, -1)), formatDate(today), formatDate(addDays(today, 1)) ];
-  Promise.all(dates.map(function(date) {
-    return fetch('/api/guide?date=' + encodeURIComponent(date)).then(function(res) {
-      if (!res.ok) throw new Error('load guide failed');
-      return res.json();
-    });
-  }))
-    .then(function(guides) { renderEPGPrograms(channel, guides); })
-    .catch(function(err) {
-      console.warn(err);
+  fetch('/api/guide?date=' + encodeURIComponent(date)).then(function(res) {
+    if (!res.ok) throw new Error('load guide failed');
+    return res.json();
+  }).then(function(guide) {
+    epgGuideCache[date] = guide || {};
+    if (epgLoadingDate === date && epgSelectedDate === date)
+      renderEPGPrograms(channel, epgGuideCache[date], date);
+  }).catch(function(err) {
+    console.warn(err);
+    if (epgLoadingDate === date && epgSelectedDate === date)
       setEPGMessage('Guide unavailable');
-    });
+  });
 }
 
 function channelMatchesFilters(ch) {
@@ -359,12 +392,54 @@ function directTSURL(stream) {
   return window.location.origin + '/ts/' + stream.proto + '/' + stream.addr + ':' + stream.port;
 }
 
+function hlsURL(stream) {
+  return window.location.origin + '/hls-compat/' + stream.proto + '/' + stream.addr + ':' + stream.port + '/index.m3u8';
+}
+
+function fmp4URL(stream) {
+  return window.location.origin + '/hls-fmp4/' + stream.proto + '/' + stream.addr + ':' + stream.port + '/index.m3u8';
+}
+
+function remuxURL(stream) {
+  return window.location.origin + '/ffmpeg/' + stream.proto + '/' + stream.addr + ':' + stream.port;
+}
+
+function transcodeURL(stream) {
+  return window.location.origin + '/transcode/' + stream.proto + '/' + stream.addr + ':' + stream.port;
+}
+
+function nativeHlsSupported() {
+  return video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('application/x-mpegURL');
+}
+
+function selectedPlaybackMode() {
+  return playbackMode ? playbackMode.value : 'auto';
+}
+
 function playbackURL(stream) {
+  if (activePlaybackMode === 'hls') return hlsURL(stream);
+  if (activePlaybackMode === 'fmp4') return fmp4URL(stream);
+  if (activePlaybackMode === 'remux') return remuxURL(stream);
+  if (activePlaybackMode === 'transcode') return transcodeURL(stream);
   return directTSURL(stream);
 }
 
 function playbackLabel() {
+  if (activePlaybackMode === 'hls') return 'compatible HLS';
+  if (activePlaybackMode === 'fmp4') return 'fMP4 HLS';
+  if (activePlaybackMode === 'remux') return 'remuxed MPEG-TS';
+  if (activePlaybackMode === 'transcode') return 'transcoded MPEG-TS';
   return 'direct MPEG-TS';
+}
+
+function initialPlaybackMode() {
+  const mode = selectedPlaybackMode();
+  if (mode === 'direct' || mode === 'remux' || mode === 'transcode' || mode === 'fmp4') return mode;
+  return 'hls';
+}
+
+function usesHLS() {
+  return activePlaybackMode === 'hls' || activePlaybackMode === 'fmp4';
 }
 
 function clearStallTimer() {
@@ -383,6 +458,16 @@ function clearMSEErrorTimer() {
 
 function scheduleFatalReconnect(stream, reason) {
   if (!stream || retryTimer || isReconnecting || mseErrorTimer) return;
+  const mode = selectedPlaybackMode();
+  if (mode === 'auto' && activePlaybackMode !== 'hls' && !autoFallbackUsed) {
+    autoFallbackUsed = true;
+    statusEl.textContent = reason + ', switching to HLS...';
+    mseErrorTimer = setTimeout(function() {
+      mseErrorTimer = null;
+      reconnect(stream, reason, 'hls');
+    }, fatalMSEReconnectMS);
+    return;
+  }
   statusEl.textContent = reason + ', rebuilding player...';
   mseErrorTimer = setTimeout(function() {
     mseErrorTimer = null;
@@ -433,7 +518,7 @@ function tryResumePlayback(reason) {
 function playStream(stream, updateURL) {
   retryCount = 0;
   autoFallbackUsed = false;
-  activePlaybackMode = 'direct';
+  activePlaybackMode = initialPlaybackMode();
   stop();
   if (updateURL !== false) updatePageURL(stream);
   connect(stream);
@@ -452,6 +537,7 @@ function playbackDiagnostics() {
     height: video.videoHeight,
     errorCode: err ? err.code : 0,
     errorMessage: err ? err.message : '',
+    activePlaybackMode: activePlaybackMode,
     retryCount: retryCount,
     firstFrameSeen: firstFrameSeen,
     msSinceProgress: msSincePlaybackProgress(),
@@ -462,10 +548,11 @@ function playbackDiagnostics() {
   };
 }
 
-function reconnect(stream, reason) {
+function reconnect(stream, reason, nextMode) {
   const serial = playSerial;
   if (!stream || retryTimer || isReconnecting) return;
   console.warn('reconnect:', reason, playbackDiagnostics());
+  if (nextMode) activePlaybackMode = nextMode;
   isReconnecting = true;
   stopForReconnect();
   retryCount++;
@@ -496,6 +583,11 @@ function stopForReconnect() {
   }
   clearStallTimer();
   clearMSEErrorTimer();
+  const oldHlsPlayer = hlsPlayer;
+  hlsPlayer = null;
+  if (oldHlsPlayer) {
+    oldHlsPlayer.destroy();
+  }
   const oldPlayer = player;
   player = null;
   if (oldPlayer) {
@@ -512,21 +604,72 @@ function stopForReconnect() {
   statsEl.textContent = '';
 }
 
-function connect(stream) {
-  const serial = playSerial;
-  lastPlaybackTime = 0;
-  lastPlaybackProgressAt = Date.now();
-  lastConnectAt = Date.now();
-  firstFrameSeen = false;
-  isReconnecting = false;
-  currentStream = stream;
-  currentChannelKey = streamKey(stream);
-  setActiveChannel();
-  loadEPG();
-  streamInfo.textContent = stream.proto.toUpperCase() + ' ' + stream.addr + ':' + stream.port;
-  statusEl.textContent = 'Connecting to ' + playbackLabel() + '...';
-  loading.style.display = 'block';
+function startStatsTimer() {
+  if (statsTimer) clearInterval(statsTimer);
+  statsTimer = setInterval(updateStats, 500);
+}
 
+function connectHLS(stream, serial) {
+  const url = playbackURL(stream);
+  if (nativeHlsSupported()) {
+    video.src = url;
+    const playPromise = video.play();
+    if (playPromise) {
+      playPromise.catch(function(err) {
+        if (serial !== playSerial) return;
+        console.warn('hls playback start failed:', err, playbackDiagnostics());
+        statusEl.textContent = 'HLS playback failed: ' + (err && err.message ? err.message : err);
+      });
+    }
+    startStatsTimer();
+    return;
+  }
+  if (typeof Hls === 'undefined' || !Hls.isSupported()) {
+    if (selectedPlaybackMode() === 'auto') {
+      reconnect(stream, 'HLS not supported', 'direct');
+      return;
+    }
+    statusEl.textContent = 'This browser does not support HLS playback';
+    return;
+  }
+  hlsPlayer = new Hls({
+    enableWorker: true,
+    liveSyncDurationCount: 1,
+    liveMaxLatencyDurationCount: 3,
+    manifestLoadingMaxRetry: 0,
+    levelLoadingMaxRetry: 1,
+    fragLoadingMaxRetry: 1,
+  });
+  hlsPlayer.on(Hls.Events.ERROR, function(event, data) {
+    if (serial !== playSerial) return;
+    console.error('hls error:', data, playbackDiagnostics());
+    if (data && data.fatal) {
+      if (selectedPlaybackMode() === 'auto') {
+        reconnect(stream, 'fatal HLS error', 'direct');
+        return;
+      }
+      statusEl.textContent = 'Fatal HLS error';
+      return;
+    }
+    statusEl.textContent = 'HLS warning, monitoring playback...';
+  });
+  hlsPlayer.loadSource(url);
+  hlsPlayer.attachMedia(video);
+  hlsPlayer.on(Hls.Events.MANIFEST_PARSED, function() {
+    if (serial !== playSerial) return;
+    const playPromise = video.play();
+    if (playPromise) {
+      playPromise.catch(function(err) {
+        if (serial !== playSerial) return;
+        console.warn('hls playback start failed:', err, playbackDiagnostics());
+        statusEl.textContent = 'HLS playback failed: ' + (err && err.message ? err.message : err);
+      });
+    }
+  });
+  startStatsTimer();
+}
+
+function connectMpegTS(stream, serial) {
   if (typeof mpegts === 'undefined') {
     statusEl.textContent = 'mpegts.js failed to load';
     return;
@@ -585,22 +728,35 @@ function connect(stream) {
       const errName = err && err.name ? err.name : '';
       if (errName === 'NotAllowedError') {
         video.controls = true;
-        statusEl.textContent = 'Click the video to start playback with audio';
-        return;
+        statusEl.textContent = 'Click the video to start playback';
+      } else {
+        statusEl.textContent = 'Playback start failed: ' + (err && err.message ? err.message : err);
       }
-      if (errName === 'AbortError') {
-        statusEl.textContent = 'Playback start interrupted, monitoring...';
-        return;
-      }
-      if (errName === 'NotSupportedError') {
-        statusEl.textContent = 'Playback source is not supported by this browser';
-        return;
-      }
-      statusEl.textContent = 'Playback start warning: ' + errName;
     });
   }
+  startStatsTimer();
+}
 
-  statsTimer = setInterval(updateStats, 500);
+function connect(stream) {
+  const serial = playSerial;
+  lastPlaybackTime = 0;
+  lastPlaybackProgressAt = Date.now();
+  lastConnectAt = Date.now();
+  firstFrameSeen = false;
+  isReconnecting = false;
+  currentStream = stream;
+  currentChannelKey = streamKey(stream);
+  setActiveChannel();
+  loadEPG();
+  streamInfo.textContent = stream.proto.toUpperCase() + ' ' + stream.addr + ':' + stream.port;
+  statusEl.textContent = 'Connecting to ' + playbackLabel() + '...';
+  loading.style.display = 'block';
+
+  if (usesHLS()) {
+    connectHLS(stream, serial);
+    return;
+  }
+  connectMpegTS(stream, serial);
 }
 
 function onLoadedMetadata() {
@@ -623,10 +779,10 @@ function updateStats() {
     firstFrameSeen = true;
     loading.style.display = 'none';
   }
-  if (currentStream && video.paused && !video.ended && msSinceProgress > resumeAttemptMS) {
+  if (currentStream && !usesHLS() && video.paused && !video.ended && msSinceProgress > resumeAttemptMS) {
     tryResumePlayback('Playback paused');
   }
-  if (currentStream && video.paused && !video.ended && msSinceProgress > pausedReconnectMS) {
+  if (currentStream && !usesHLS() && video.paused && !video.ended && msSinceProgress > pausedReconnectMS) {
     reconnect(currentStream, 'playback remained paused');
   } else if (currentStream && msSinceProgress > reconnectThreshold()) {
     reconnect(currentStream, 'playback stopped progressing');

@@ -32,7 +32,9 @@ type Config struct {
 	SocketBufferSize     int
 	MaxClients           int
 	MaxClientsPerStream  int
-	FFmpegPath           string
+	FFmpegWorkerURL      string
+	FFmpegInputBaseURL   string
+	FFmpegFallbackDirect bool
 	RawFlushSize         int
 	RawFlushIntervalMS   int
 	RefreshEnabled       bool
@@ -58,7 +60,9 @@ func DefaultConfig() *Config {
 		SocketBufferSize:     4 * 1024 * 1024, // 4MB
 		MaxClients:           32,
 		MaxClientsPerStream:  8,
-		FFmpegPath:           "/usr/bin/ffmpeg",
+		FFmpegWorkerURL:      "",
+		FFmpegInputBaseURL:   "",
+		FFmpegFallbackDirect: true,
 		RawFlushSize:         128 * 1024,
 		RawFlushIntervalMS:   100,
 		RefreshEnabled:       true,
@@ -93,6 +97,24 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxClientsPerStream < 0 {
 		return fmt.Errorf("max_clients_per_stream cannot be negative")
+	}
+	if c.FFmpegWorkerURL != "" {
+		workerURL, err := url.Parse(c.FFmpegWorkerURL)
+		if err != nil || workerURL.Scheme == "" || workerURL.Host == "" {
+			return fmt.Errorf("invalid ffmpeg_worker_url %q", c.FFmpegWorkerURL)
+		}
+		if workerURL.Scheme != "http" && workerURL.Scheme != "https" {
+			return fmt.Errorf("ffmpeg_worker_url must use http or https")
+		}
+	}
+	if c.FFmpegInputBaseURL != "" {
+		inputURL, err := url.Parse(c.FFmpegInputBaseURL)
+		if err != nil || inputURL.Scheme == "" || inputURL.Host == "" {
+			return fmt.Errorf("invalid ffmpeg_input_base_url %q", c.FFmpegInputBaseURL)
+		}
+		if inputURL.Scheme != "http" && inputURL.Scheme != "https" {
+			return fmt.Errorf("ffmpeg_input_base_url must use http or https")
+		}
 	}
 	if c.RawFlushSize <= 0 {
 		return fmt.Errorf("raw_flush_size must be positive")

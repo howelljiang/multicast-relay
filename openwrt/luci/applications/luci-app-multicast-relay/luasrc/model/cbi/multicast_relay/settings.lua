@@ -19,8 +19,6 @@ s:option(Value, "max_clients", translate("Max Clients"),
     translate("Maximum total streaming clients. 0 means unlimited."))
 s:option(Value, "max_clients_per_stream", translate("Max Clients Per Stream"),
     translate("Maximum WebSocket/HLS subscribers per stream. 0 means unlimited."))
-s:option(Value, "ffmpeg_path", translate("FFmpeg Path"),
-    translate("Path to ffmpeg used by the Jellyfin remux endpoint."))
 s:option(Value, "raw_flush_size", translate("Raw Flush Size"),
     translate("Bytes to accumulate before flushing raw TS to HTTP clients."))
 s:option(Value, "raw_flush_interval_ms", translate("Raw Flush Interval"),
