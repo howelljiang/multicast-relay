@@ -10,7 +10,7 @@
 <div id="app">
   <aside id="sidebar">
     <div class="logo">IPTV Player</div>
-    <div id="player-version">Player version: 2026-05-19-standalone-3</div>
+    <div id="player-version">Player version: 2026-05-20-standalone-10</div>
     <div id="channel-controls">
       <input type="text" id="url-input" placeholder="udp://239.1.1.1:5000" autocomplete="off">
       <button id="btn-play-url">Play</button>
@@ -19,8 +19,11 @@
       <label for="playback-mode">Mode</label>
       <select id="playback-mode">
         <option value="auto">Auto</option>
-        <option value="direct">Direct</option>
-        <option value="compatible">Compatible</option>
+        <option value="hls">Best Compatibility</option>
+        <option value="fmp4">fMP4 HLS</option>
+        <option value="direct">Low Latency</option>
+        <option value="remux">Remux</option>
+        <option value="transcode">Transcode</option>
       </select>
     </div>
     <div id="channel-filters">
@@ -40,13 +43,17 @@
       <span id="stats"></span>
     </div>
     <div id="epg-panel">
-      <div id="epg-title">Program Guide</div>
-      <div id="epg-timeline"></div>
+      <div id="epg-header">
+        <div id="epg-title">Program Guide</div>
+        <div id="epg-days"></div>
+      </div>
+      <div id="epg-list"></div>
     </div>
   </main>
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js"></script>
 <script src="/player.js"></script>
 </body>
 </html>

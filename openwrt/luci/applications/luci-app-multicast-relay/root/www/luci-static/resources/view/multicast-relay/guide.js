@@ -55,7 +55,11 @@ function formatTime(value) {
 }
 
 function iconURL(logo, stats) {
-	if (!logo || logo.charAt(0) != '/')
+	if (!logo)
+		return logo;
+	if (logo.indexOf('/icon/') === 0)
+		return '/cgi-bin/multicast-relay-icon?id=' + encodeURIComponent(logo.slice(6));
+	if (logo.charAt(0) != '/')
 		return logo;
 	return relayBase(stats) + logo;
 }
@@ -93,14 +97,8 @@ function relayURL(ch, stats) {
 	}
 }
 
-function playerURL(ch) {
-	if (!ch.id)
-		return '';
-	return L.url('admin/services/multicast_relay/player') + '?channel=' + encodeURIComponent(ch.id);
-}
-
 function playURL(ch, stats) {
-	return window.location.protocol == 'https:' ? relayURL(ch, stats) : playerURL(ch) || relayURL(ch, stats);
+	return relayURL(ch, stats);
 }
 
 function writeClipboard(text) {

@@ -35,14 +35,6 @@
       "path": "multicast-relay/channels"
     }
   },
-  "admin/services/multicast_relay/player": {
-    "title": "Player",
-    "order": 35,
-    "action": {
-      "type": "view",
-      "path": "multicast-relay/player"
-    }
-  },
   "admin/services/multicast_relay/guide": {
     "title": "Program Guide",
     "order": 40,

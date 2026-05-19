@@ -20,7 +20,9 @@ import (
 //	    option socket_buffer_size '4194304'
 //	    option max_clients '32'
 //	    option max_clients_per_stream '8'
-//	    option ffmpeg_path '/usr/bin/ffmpeg'
+//	    option ffmpeg_worker_url 'http://docker-host:8090'
+//	    option ffmpeg_input_base_url 'http://router:8088'
+//	    option ffmpeg_fallback_direct '1'
 //	    option sniff_enabled '0'
 //	    option sniff_interface 'br-iptv'
 //	    option sniff_output_dir '/etc/multicast-relay/sniff'
@@ -139,8 +141,12 @@ func applyMainOptions(data []byte, cfg *Config) {
 				if n, err := strconv.Atoi(value); err == nil {
 					cfg.MaxClientsPerStream = n
 				}
-			case "ffmpeg_path":
-				cfg.FFmpegPath = value
+			case "ffmpeg_worker_url":
+				cfg.FFmpegWorkerURL = value
+			case "ffmpeg_input_base_url":
+				cfg.FFmpegInputBaseURL = value
+			case "ffmpeg_fallback_direct":
+				cfg.FFmpegFallbackDirect = value == "1"
 			case "raw_flush_size":
 				if n, err := strconv.Atoi(value); err == nil {
 					cfg.RawFlushSize = n

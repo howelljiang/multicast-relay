@@ -3,7 +3,7 @@
 'require rpc';
 'require ui';
 
-var UI_VERSION = '2026-05-19-frontend-1';
+var UI_VERSION = '2026-05-20-frontend-1';
 
 var callStats = rpc.declare({
 	object: 'luci.multicast-relay',
@@ -121,7 +121,7 @@ function renderSummary(stats) {
 
 function renderServiceURLs(stats) {
 	var base = relayBase(stats);
-	var paths = [ 'playlist.m3u', 'playlist-jellyfin.m3u', 'playlist-jellyfin-remux.m3u', 'epg.xml' ];
+	var paths = [ 'playlist.m3u', 'playlist-hls.m3u', 'playlist-hls-compat.m3u', 'playlist-hls-fmp4.m3u', 'epg.xml' ];
 	var rows = [ E('tr', [ E('th', [ _('Service') ]), E('th', [ _('URL') ]), E('th', [ _('Action') ]) ]) ];
 
 	paths.forEach(function(path) {

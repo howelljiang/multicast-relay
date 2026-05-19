@@ -1,0 +1,39 @@
+#!/bin/sh
+
+key=""
+query="&${QUERY_STRING:-}&"
+case "$query" in
+	*id=????????????????????????????????????????????????????????????????*)
+		key="$(printf '%s' "$query" | sed -n 's/^.*[&]id=\([a-f0-9]\{64\}\)[&].*$/\1/p')"
+		;;
+esac
+
+if [ -z "$key" ]; then
+	printf 'Status: 400 Bad Request\r\nContent-Type: text/plain\r\n\r\ninvalid icon id\n'
+	exit 0
+fi
+
+listen="$(uci -q get multicast-relay.main.http_listen)"
+listen="${listen:-0.0.0.0:8088}"
+port="${listen##*:}"
+case "$port" in
+	''|*[!0-9]*) port=8088 ;;
+esac
+
+cache="/tmp/multicast-relay-luci-icon-cache/$key"
+if [ -s "$cache" ]; then
+	printf 'Content-Type: image/jpeg\r\nCache-Control: public, max-age=86400\r\n\r\n'
+	cat "$cache"
+	exit 0
+fi
+
+tmp="${cache}.$$"
+mkdir -p "${cache%/*}"
+if curl -fsS --connect-timeout 2 --max-time 10 "http://127.0.0.1:${port}/icon/${key}" -o "$tmp" && [ -s "$tmp" ]; then
+	mv "$tmp" "$cache"
+	printf 'Content-Type: image/jpeg\r\nCache-Control: public, max-age=86400\r\n\r\n'
+	cat "$cache"
+else
+	rm -f "$tmp"
+	printf 'Status: 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\nfetch icon failed\n'
+fi

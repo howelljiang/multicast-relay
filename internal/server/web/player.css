@@ -218,35 +218,71 @@ body {
 }
 
 #epg-panel {
-  height: 132px;
+  height: 204px;
   background: var(--sidebar-bg);
   border-top: 1px solid var(--border);
   padding: 10px 14px;
   flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#epg-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 #epg-title {
   color: var(--accent);
   font-size: 13px;
   font-weight: 700;
-  margin-bottom: 8px;
+  flex: 0 0 auto;
 }
 
-#epg-timeline {
+#epg-days {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   overflow-x: auto;
-  padding-bottom: 4px;
+  flex: 1;
+  min-width: 220px;
+  padding-bottom: 2px;
+}
+
+.epg-day {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 4px 9px;
+  white-space: nowrap;
+}
+
+.epg-day.active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+#epg-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .epg-item {
-  min-width: 150px;
-  max-width: 190px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
   padding: 8px;
   font-size: 12px;
+  min-width: 0;
 }
 
 .epg-item.past {
@@ -283,6 +319,6 @@ body {
   #app { flex-direction: column; }
   #sidebar { width: 100%; height: auto; max-height: 40vh; }
   #player-area { flex: 1; }
-  #epg-panel { height: 118px; }
+  #epg-panel { height: 168px; }
   #channel-list { max-height: 30vh; }
 }
