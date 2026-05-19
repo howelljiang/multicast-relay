@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -89,7 +90,37 @@ func (m *Manager) RegisterRawHTTPClient(info RawHTTPClientInfo, cancel context.C
 	m.rawMu.Unlock()
 	atomic.AddInt32(&m.rawHTTPClients, 1)
 
+	m.cancelSupersededRawHTTPClients(id, status)
+
 	return id, true
+}
+
+func (m *Manager) cancelSupersededRawHTTPClients(newID string, status RawHTTPClientStatus) {
+	newHost, _, err := net.SplitHostPort(status.RemoteAddr)
+	if err != nil {
+		newHost = status.RemoteAddr
+	}
+	var superseded []*rawHTTPClient
+
+	m.rawMu.RLock()
+	for id, client := range m.rawClients {
+		if id == newID || client.Stream != status.Stream || client.Endpoint != status.Endpoint {
+			continue
+		}
+		host, _, err := net.SplitHostPort(client.RemoteAddr)
+		if err != nil {
+			host = client.RemoteAddr
+		}
+		if host == newHost {
+			superseded = append(superseded, client)
+		}
+	}
+	m.rawMu.RUnlock()
+
+	for _, client := range superseded {
+		log.Printf("raw http client superseded, disconnecting: %s replaced by %s %s", client.ID, newID, client.Stream)
+		client.cancel()
+	}
 }
 
 // AddRawHTTPClientBytes adds transmitted bytes to a raw HTTP client.

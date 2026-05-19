@@ -3,6 +3,8 @@
 'require rpc';
 'require ui';
 
+var UI_VERSION = '2026-05-19-frontend-1';
+
 var callStats = rpc.declare({
 	object: 'luci.multicast-relay',
 	method: 'stats',
@@ -250,8 +252,9 @@ return view.extend({
 	render: function(data) {
 		return E('div', {}, [
 			E('h2', [ _('IPTV Multicast Relay - Status') ]),
+			E('p', { 'style': 'color: #666; font-size: 12px;' }, [ _('LuCI UI version: %s').format(UI_VERSION) ]),
 			renderSummary(data[0] || {}),
-				renderServiceURLs(data[0] || {}),
+			renderServiceURLs(data[0] || {}),
 			renderRefreshStatus(data[3] || {}),
 			renderClients(data[1] || []),
 			renderStreams(data[2] || [])

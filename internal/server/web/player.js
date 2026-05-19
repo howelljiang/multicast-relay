@@ -27,6 +27,23 @@ let autoFallbackUsed = false;
 let stallTimer = null;
 let lastPlaybackTime = 0;
 let lastPlaybackProgressAt = Date.now();
+let lastConnectAt = 0;
+let isReconnecting = false;
+let firstFrameSeen = false;
+let lastResumeAttemptAt = 0;
+let mseErrorTimer = null;
+const startupGraceMS = 20000;
+const playbackStallMS = 18000;
+const stallConfirmMS = 12000;
+const pausedReconnectMS = 8000;
+const resumeAttemptMS = 3000;
+const fatalMSEReconnectMS = 1000;
+const teardownGraceMS = 400;
+
+function iconURL(logo) {
+  if (!logo || logo.charAt(0) !== '/') return logo;
+  return window.location.origin + logo;
+}
 
 function getStreamFromURL(url) {
   const match = url.match(/^(udp|rtp):\/\/([\d.]+):(\d+)/);
@@ -300,7 +317,7 @@ function renderChannelList() {
 
     if (ch.logo) {
       const img = document.createElement('img');
-      img.src = ch.logo;
+      img.src = iconURL(ch.logo);
       img.alt = '';
       item.appendChild(img);
     }
@@ -342,26 +359,12 @@ function directTSURL(stream) {
   return window.location.origin + '/ts/' + stream.proto + '/' + stream.addr + ':' + stream.port;
 }
 
-function transcodeURL(stream) {
-  return window.location.origin + '/transcode/' + stream.proto + '/' + stream.addr + ':' + stream.port;
-}
-
-function selectedPlaybackMode() {
-  return playbackMode ? playbackMode.value : 'auto';
-}
-
 function playbackURL(stream) {
-  return activePlaybackMode === 'compatible' ? transcodeURL(stream) : directTSURL(stream);
+  return directTSURL(stream);
 }
 
 function playbackLabel() {
-  return activePlaybackMode === 'compatible' ? 'compatible transcoded stream' : 'direct MPEG-TS';
-}
-
-function shouldFallbackToCompatible(reason) {
-  const mode = selectedPlaybackMode();
-  if (mode !== 'auto' || activePlaybackMode !== 'direct' || autoFallbackUsed) return false;
-  return reason.indexOf('MediaError') >= 0 || reason.indexOf('MediaMSEError') >= 0 || reason.indexOf('video playback error') >= 0;
+  return 'direct MPEG-TS';
 }
 
 function clearStallTimer() {
@@ -371,44 +374,106 @@ function clearStallTimer() {
   }
 }
 
+function clearMSEErrorTimer() {
+  if (mseErrorTimer) {
+    clearTimeout(mseErrorTimer);
+    mseErrorTimer = null;
+  }
+}
+
+function scheduleFatalReconnect(stream, reason) {
+  if (!stream || retryTimer || isReconnecting || mseErrorTimer) return;
+  statusEl.textContent = reason + ', rebuilding player...';
+  mseErrorTimer = setTimeout(function() {
+    mseErrorTimer = null;
+    reconnect(stream, reason);
+  }, fatalMSEReconnectMS);
+}
+
 function markPlaybackProgress() {
-  if (!video) return;
+  if (!video) return false;
+  let progressed = false;
   if (video.currentTime !== lastPlaybackTime) {
     lastPlaybackTime = video.currentTime;
+    progressed = true;
+  }
+  if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0 && video.videoHeight > 0) {
+    firstFrameSeen = true;
+    progressed = true;
+  }
+  if (progressed) {
     lastPlaybackProgressAt = Date.now();
+    clearStallTimer();
+  }
+  return progressed;
+}
+
+function msSincePlaybackProgress() {
+  return Date.now() - lastPlaybackProgressAt;
+}
+
+function reconnectThreshold() {
+  return firstFrameSeen ? playbackStallMS : startupGraceMS;
+}
+
+function tryResumePlayback(reason) {
+  if (!currentStream || !video.paused || isReconnecting) return;
+  const now = Date.now();
+  if (now - lastResumeAttemptAt < resumeAttemptMS) return;
+  lastResumeAttemptAt = now;
+  statusEl.textContent = reason + ', trying to resume playback...';
+  const playPromise = video.play();
+  if (playPromise) {
+    playPromise.catch(function(err) {
+      console.warn('resume playback failed:', err, playbackDiagnostics());
+    });
   }
 }
 
 function playStream(stream, updateURL) {
   retryCount = 0;
   autoFallbackUsed = false;
-  activePlaybackMode = selectedPlaybackMode() === 'compatible' ? 'compatible' : 'direct';
+  activePlaybackMode = 'direct';
   stop();
   if (updateURL !== false) updatePageURL(stream);
   connect(stream);
 }
 
+function playbackDiagnostics() {
+  const err = video.error;
+  return {
+    readyState: video.readyState,
+    networkState: video.networkState,
+    paused: video.paused,
+    ended: video.ended,
+    currentTime: video.currentTime,
+    duration: video.duration,
+    width: video.videoWidth,
+    height: video.videoHeight,
+    errorCode: err ? err.code : 0,
+    errorMessage: err ? err.message : '',
+    retryCount: retryCount,
+    firstFrameSeen: firstFrameSeen,
+    msSinceProgress: msSincePlaybackProgress(),
+    msSinceConnect: lastConnectAt ? Date.now() - lastConnectAt : 0,
+    msSinceResumeAttempt: lastResumeAttemptAt ? Date.now() - lastResumeAttemptAt : 0,
+    isReconnecting: isReconnecting,
+    stream: streamKey(currentStream)
+  };
+}
+
 function reconnect(stream, reason) {
   const serial = playSerial;
-  if (!stream || retryTimer) return;
-  if (shouldFallbackToCompatible(reason)) {
-    autoFallbackUsed = true;
-    activePlaybackMode = 'compatible';
-    retryCount = 0;
-    statusEl.textContent = reason + ', switching to compatible transcoded playback...';
-    stopForReconnect();
-    window.setTimeout(function() {
-      if (serial !== playSerial) return;
-      connect(stream);
-    }, 0);
-    return;
-  }
+  if (!stream || retryTimer || isReconnecting) return;
+  console.warn('reconnect:', reason, playbackDiagnostics());
+  isReconnecting = true;
   stopForReconnect();
   retryCount++;
-  const delay = Math.min(10000, 1000 * retryCount);
+  const delay = Math.min(15000, 2000 * retryCount) + teardownGraceMS;
   statusEl.textContent = reason + ', reconnecting in ' + Math.round(delay / 1000) + 's...';
   retryTimer = setTimeout(function() {
     retryTimer = null;
+    isReconnecting = false;
     if (serial !== playSerial) return;
     connect(stream);
   }, delay);
@@ -420,23 +485,8 @@ function stop() {
     clearTimeout(retryTimer);
     retryTimer = null;
   }
-  if (statsTimer) {
-    clearInterval(statsTimer);
-    statsTimer = null;
-  }
-  clearStallTimer();
-  if (player) {
-    try { player.pause(); } catch (e) {}
-    try { player.unload(); } catch (e) {}
-    try { player.detachMediaElement(); } catch (e) {}
-    player.destroy();
-    player = null;
-  }
-  video.pause();
-  video.removeAttribute('src');
-  video.load();
-  loading.style.display = 'block';
-  statsEl.textContent = '';
+  isReconnecting = false;
+  stopForReconnect();
 }
 
 function stopForReconnect() {
@@ -445,15 +495,18 @@ function stopForReconnect() {
     statsTimer = null;
   }
   clearStallTimer();
-  if (player) {
-    try { player.pause(); } catch (e) {}
-    try { player.unload(); } catch (e) {}
-    try { player.detachMediaElement(); } catch (e) {}
-    player.destroy();
-    player = null;
+  clearMSEErrorTimer();
+  const oldPlayer = player;
+  player = null;
+  if (oldPlayer) {
+    try { oldPlayer.pause(); } catch (e) {}
+    try { oldPlayer.unload(); } catch (e) {}
+    try { oldPlayer.detachMediaElement(); } catch (e) {}
+    oldPlayer.destroy();
   }
   video.pause();
   video.removeAttribute('src');
+  video.srcObject = null;
   video.load();
   loading.style.display = 'block';
   statsEl.textContent = '';
@@ -463,11 +516,14 @@ function connect(stream) {
   const serial = playSerial;
   lastPlaybackTime = 0;
   lastPlaybackProgressAt = Date.now();
+  lastConnectAt = Date.now();
+  firstFrameSeen = false;
+  isReconnecting = false;
   currentStream = stream;
   currentChannelKey = streamKey(stream);
   setActiveChannel();
   loadEPG();
-  streamInfo.textContent = stream.proto.toUpperCase() + ' ' + stream.addr + ':' + stream.port + ' / ' + (activePlaybackMode === 'compatible' ? 'Compatible' : 'Direct');
+  streamInfo.textContent = stream.proto.toUpperCase() + ' ' + stream.addr + ':' + stream.port;
   statusEl.textContent = 'Connecting to ' + playbackLabel() + '...';
   loading.style.display = 'block';
 
@@ -494,12 +550,21 @@ function connect(stream) {
 
   player.on(mpegts.Events.ERROR, function(type, detail, info) {
     if (serial !== playSerial) return;
-    console.error('mpegts error:', type, detail, info);
-    if (String(type).indexOf('Network') < 0 && Date.now() - lastPlaybackProgressAt < 3000) {
+    console.error('mpegts error:', type, detail, info, playbackDiagnostics());
+    const typeText = String(type || '');
+    const detailText = String(detail || '');
+    if (video.error || typeText.indexOf('Media') >= 0 || detailText.indexOf('MediaMSEError') >= 0) {
+      scheduleFatalReconnect(stream, 'fatal media buffer error');
+      return;
+    }
+    if (typeText.indexOf('Network') < 0) {
       statusEl.textContent = 'Playback warning: ' + type + ' / ' + detail;
       return;
     }
-    reconnect(stream, 'mpegts error: ' + type + ' / ' + detail);
+    statusEl.textContent = 'Network warning, monitoring playback...';
+    if (msSincePlaybackProgress() > reconnectThreshold()) {
+      reconnect(stream, 'mpegts network error: ' + detail);
+    }
   });
 
   player.on(mpegts.Events.LOADING_COMPLETE, function() {
@@ -516,9 +581,22 @@ function connect(stream) {
   if (playPromise) {
     playPromise.catch(function(err) {
       if (serial !== playSerial) return;
-      console.warn('autoplay blocked:', err);
-      video.controls = true;
-      statusEl.textContent = 'Click the video play button to start playback with audio';
+      console.warn('playback start failed:', err, playbackDiagnostics());
+      const errName = err && err.name ? err.name : '';
+      if (errName === 'NotAllowedError') {
+        video.controls = true;
+        statusEl.textContent = 'Click the video to start playback with audio';
+        return;
+      }
+      if (errName === 'AbortError') {
+        statusEl.textContent = 'Playback start interrupted, monitoring...';
+        return;
+      }
+      if (errName === 'NotSupportedError') {
+        statusEl.textContent = 'Playback source is not supported by this browser';
+        return;
+      }
+      statusEl.textContent = 'Playback start warning: ' + errName;
     });
   }
 
@@ -539,32 +617,54 @@ function updateStats() {
   if (!video) return;
   markPlaybackProgress();
   const size = video.videoWidth && video.videoHeight ? video.videoWidth + 'x' + video.videoHeight : 'no frame';
-  statsEl.textContent = size + ' / ' + video.currentTime.toFixed(1) + 's';
+  const msSinceProgress = msSincePlaybackProgress();
+  statsEl.textContent = size + ' / ' + video.currentTime.toFixed(1) + 's / idle ' + Math.round(msSinceProgress / 1000) + 's';
   if (video.videoWidth > 0 && video.videoHeight > 0 && video.currentTime > 0) {
+    firstFrameSeen = true;
     loading.style.display = 'none';
   }
-  if (currentStream && !video.paused && Date.now() - lastPlaybackProgressAt > 8000) {
+  if (currentStream && video.paused && !video.ended && msSinceProgress > resumeAttemptMS) {
+    tryResumePlayback('Playback paused');
+  }
+  if (currentStream && video.paused && !video.ended && msSinceProgress > pausedReconnectMS) {
+    reconnect(currentStream, 'playback remained paused');
+  } else if (currentStream && msSinceProgress > reconnectThreshold()) {
     reconnect(currentStream, 'playback stopped progressing');
+  } else if (currentStream && !firstFrameSeen && Date.now() - lastConnectAt > 5000) {
+    statusEl.textContent = 'Waiting for first frames...';
   }
 }
 
 video.addEventListener('error', function() {
-  if (currentStream) reconnect(currentStream, 'video playback error');
+  console.error('video error:', playbackDiagnostics());
+  if (!currentStream) return;
+  scheduleFatalReconnect(currentStream, 'video media error');
 });
 
 video.addEventListener('stalled', function() {
   if (!currentStream || stallTimer) return;
-  statusEl.textContent = 'Stream stalled, checking playback progress...';
+  statusEl.textContent = 'Stream stalled, monitoring playback...';
   stallTimer = setTimeout(function() {
     stallTimer = null;
-    if (currentStream && Date.now() - lastPlaybackProgressAt > 5000) {
+    if (currentStream && msSincePlaybackProgress() > stallConfirmMS) {
       reconnect(currentStream, 'stream stalled');
     }
-  }, 3000);
+  }, stallConfirmMS);
 });
 
+video.addEventListener('timeupdate', markPlaybackProgress);
+video.addEventListener('playing', markPlaybackProgress);
+video.addEventListener('canplay', markPlaybackProgress);
+video.addEventListener('loadeddata', markPlaybackProgress);
+video.addEventListener('progress', markPlaybackProgress);
+
 video.addEventListener('click', function() {
-  video.play();
+  const playPromise = video.play();
+  if (playPromise) {
+    playPromise.catch(function(err) {
+      console.warn('manual play failed:', err);
+    });
+  }
 });
 
 document.getElementById('btn-play-url').addEventListener('click', function() {
