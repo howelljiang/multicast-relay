@@ -21,7 +21,14 @@ function tableOrEmpty(rows, emptyText) {
 	return E('table', { 'class': 'table' }, rows);
 }
 
-function renderIcon(logo) {
+function iconURL(logo, stats) {
+	if (!logo || logo.charAt(0) != '/')
+		return logo;
+	return relayBase(stats) + logo;
+}
+
+function renderIcon(logo, stats) {
+	logo = iconURL(logo, stats);
 	if (!logo)
 		return null;
 	return E('img', {
@@ -88,7 +95,7 @@ function playRelayURL(ch, stats) {
 		ui.addNotification(null, E('p', [ _('No relay URL available for this channel.') ]), 'error');
 		return;
 	}
-	window.open(url, '_blank', 'noopener');
+	window.open(url, 'multicast_relay_player', 'noopener');
 }
 
 function renderName(ch, stats) {
@@ -105,7 +112,7 @@ function renderName(ch, stats) {
 		'click': function() { return playRelayURL(ch, stats); }
 	}, [ _('Play Now') ]);
 	return E('div', { 'style': 'display: flex; align-items: center; gap: 10px; min-width: 260px;' }, [
-		renderIcon(ch.logo),
+			renderIcon(ch.logo, stats),
 		E('span', { 'style': 'font-weight: 600;' }, [ ch.name || '-' ]),
 		copyButton,
 		playButton

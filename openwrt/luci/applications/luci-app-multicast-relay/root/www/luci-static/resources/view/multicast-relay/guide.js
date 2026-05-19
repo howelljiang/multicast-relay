@@ -54,7 +54,14 @@ function formatTime(value) {
 	return String(value).slice(0, 5);
 }
 
-function renderIcon(logo) {
+function iconURL(logo, stats) {
+	if (!logo || logo.charAt(0) != '/')
+		return logo;
+	return relayBase(stats) + logo;
+}
+
+function renderIcon(logo, stats) {
+	logo = iconURL(logo, stats);
 	if (!logo)
 		return null;
 	return E('img', {
@@ -121,7 +128,7 @@ function playRelayURL(ch, stats) {
 		ui.addNotification(null, E('p', [ _('No relay URL available for this channel.') ]), 'error');
 		return;
 	}
-	window.open(url, '_blank', 'noopener');
+	window.open(url, 'multicast_relay_player', 'noopener');
 }
 
 function showChannelSchedule(ch, centerDate) {
@@ -268,7 +275,7 @@ function renderGuide(guide, stats, date) {
 		});
 
 		var channelCell = E('div', { 'style': 'display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 240px; text-align: center;' }, [
-			renderIcon(ch.logo),
+			renderIcon(ch.logo, stats),
 			renderName(ch, stats, date)
 		]);
 		var cells = [ E('td', { 'style': 'position: sticky; left: 0; background: inherit; z-index: 1; min-width: 260px; vertical-align: top;' }, [ channelCell ]) ];

@@ -2,13 +2,18 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -21,11 +26,15 @@ import (
 	"multicast-relay/internal/refresh"
 	"multicast-relay/internal/sniff"
 	"multicast-relay/internal/stream"
+	"multicast-relay/internal/tsutil"
 )
 
 const (
 	rawTSReadTimeout     = 10 * time.Second
 	rawHTTPClientTimeout = 30 * time.Second
+	iconCacheMaxAge      = 24 * time.Hour
+	iconFetchTimeout     = 10 * time.Second
+	iconMaxBytes         = 2 * 1024 * 1024
 )
 
 //go:embed web/*
@@ -60,6 +69,7 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/channel/", s.handleChannelURL)
+	mux.HandleFunc("/icon/", s.handleIconProxy)
 	mux.Handle("/", http.FileServer(http.FS(webFS)))
 
 	// udpxy-style stream URLs
@@ -296,6 +306,7 @@ func (s *Server) handleRawTS(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	var tsBuf []byte
+	cleaner := newRawTSCleaner(proto, fmt.Sprintf("%s:%s:%d", proto, host, port))
 	for {
 		select {
 		case <-ctx.Done():
@@ -320,10 +331,15 @@ func (s *Server) handleRawTS(w http.ResponseWriter, r *http.Request) {
 			log.Printf("raw ts %s:%s:%d: read error: %v", proto, host, port, err)
 			return
 		}
-		tsBuf = append(tsBuf, data...)
+		if cleaned := cleaner.feed(data); len(cleaned) > 0 {
+			tsBuf = append(tsBuf, cleaned...)
+		} else {
+			continue
+		}
 
-		packets, rest := splitTSPackets(tsBuf)
+		packets, rest := splitTSPackets(tsBuf, cleaner)
 		tsBuf = rest
+		packets = cleaner.cleanPackets(packets)
 		if len(packets) == 0 {
 			continue
 		}
@@ -336,43 +352,247 @@ func (s *Server) handleRawTS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func splitTSPackets(data []byte) ([]byte, []byte) {
-	idx := -1
-	for i := 0; i < len(data); i++ {
-		if data[i] == 0x47 {
-			idx = i
-			break
+type rawTSCleaner struct {
+	proto          string
+	label          string
+	lastReport     time.Time
+	lastRTPSeq     uint16
+	hasRTPSeq      bool
+	pat            []byte
+	pmts           map[uint16][]byte
+	pmtPIDs        map[uint16]struct{}
+	packetSincePSI int
+	diag           rawTSDiagnostics
+}
+
+type rawTSDiagnostics struct {
+	rtpPackets          uint64
+	rtpInvalid          uint64
+	rtpDiscontinuity    uint64
+	inputBytes          uint64
+	outputPackets       uint64
+	syncLoss            uint64
+	invalidTSPackets    uint64
+	transportErrorDrops uint64
+	patSeen             uint64
+	pmtSeen             uint64
+	psiInjected         uint64
+}
+
+func newRawTSCleaner(proto, label string) *rawTSCleaner {
+	return &rawTSCleaner{
+		proto:      proto,
+		label:      label,
+		lastReport: time.Now(),
+		pmts:       make(map[uint16][]byte),
+		pmtPIDs:    make(map[uint16]struct{}),
+	}
+}
+
+func (c *rawTSCleaner) feed(data []byte) []byte {
+	c.diag.inputBytes += uint64(len(data))
+	if c.proto == "rtp" && !tsutil.LooksLikeTS(data) {
+		c.diag.rtpPackets++
+		seq, payload, err := stripRTPWithSeq(data)
+		if err != nil {
+			c.diag.rtpInvalid++
+			return nil
+		}
+		if c.hasRTPSeq && seq != c.lastRTPSeq+1 {
+			c.diag.rtpDiscontinuity++
+		}
+		c.lastRTPSeq = seq
+		c.hasRTPSeq = true
+		data = payload
+	}
+	return data
+}
+
+func (c *rawTSCleaner) cleanPackets(data []byte) []byte {
+	if len(data) == 0 {
+		return nil
+	}
+	out := make([]byte, 0, len(data)+len(c.pat)+len(c.pmts)*188)
+	for len(data) >= 188 {
+		packet := data[:188]
+		data = data[188:]
+		if !validTSPacket(packet) {
+			c.diag.invalidTSPackets++
+			continue
+		}
+		if packet[1]&0x80 != 0 {
+			c.diag.transportErrorDrops++
+			continue
+		}
+		pid := tsPID(packet)
+		if pid == 0 {
+			c.diag.patSeen++
+			c.cachePAT(packet)
+		} else if _, ok := c.pmtPIDs[pid]; ok {
+			c.diag.pmtSeen++
+			c.pmts[pid] = clonePacket(packet)
+		}
+		if c.packetSincePSI >= 200 {
+			psi := c.psiPackets()
+			out = append(out, psi...)
+			c.diag.psiInjected += uint64(len(psi) / 188)
+			c.packetSincePSI = 0
+		}
+		out = append(out, packet...)
+		c.packetSincePSI++
+		c.diag.outputPackets++
+	}
+	c.report()
+	return out
+}
+
+func (c *rawTSCleaner) report() {
+	if time.Since(c.lastReport) < 10*time.Second {
+		return
+	}
+	c.lastReport = time.Now()
+	log.Printf("raw ts diag %s: input=%dB rtp=%d rtp_invalid=%d rtp_discontinuity=%d output_packets=%d sync_loss=%d invalid_ts=%d tei_drops=%d pat=%d pmt=%d cached_pmt=%d psi_injected=%d",
+		c.label,
+		c.diag.inputBytes,
+		c.diag.rtpPackets,
+		c.diag.rtpInvalid,
+		c.diag.rtpDiscontinuity,
+		c.diag.outputPackets,
+		c.diag.syncLoss,
+		c.diag.invalidTSPackets,
+		c.diag.transportErrorDrops,
+		c.diag.patSeen,
+		c.diag.pmtSeen,
+		len(c.pmts),
+		c.diag.psiInjected,
+	)
+	c.diag = rawTSDiagnostics{}
+}
+
+func (c *rawTSCleaner) cachePAT(packet []byte) {
+	c.pat = clonePacket(packet)
+	payload := tsPayload(packet)
+	if len(payload) == 0 {
+		return
+	}
+	if packet[1]&0x40 != 0 {
+		pointer := int(payload[0])
+		if len(payload) <= pointer+1 {
+			return
+		}
+		payload = payload[pointer+1:]
+	}
+	if len(payload) < 12 || payload[0] != 0x00 {
+		return
+	}
+	sectionLength := int(payload[1]&0x0f)<<8 | int(payload[2])
+	end := 3 + sectionLength - 4
+	if end > len(payload) {
+		return
+	}
+	for i := 8; i+4 <= end; i += 4 {
+		program := uint16(payload[i])<<8 | uint16(payload[i+1])
+		pid := uint16(payload[i+2]&0x1f)<<8 | uint16(payload[i+3])
+		if program != 0 {
+			c.pmtPIDs[pid] = struct{}{}
 		}
 	}
+}
+
+func (c *rawTSCleaner) psiPackets() []byte {
+	if len(c.pat) == 0 {
+		return nil
+	}
+	out := make([]byte, 0, (1+len(c.pmts))*188)
+	out = append(out, c.pat...)
+	for _, pmt := range c.pmts {
+		out = append(out, pmt...)
+	}
+	return out
+}
+
+func tsPID(packet []byte) uint16 {
+	return uint16(packet[1]&0x1f)<<8 | uint16(packet[2])
+}
+
+func tsPayload(packet []byte) []byte {
+	adaptationFieldControl := (packet[3] >> 4) & 0x03
+	if adaptationFieldControl == 1 {
+		return packet[4:]
+	}
+	if adaptationFieldControl != 3 || len(packet) < 5 {
+		return nil
+	}
+	payloadStart := 5 + int(packet[4])
+	if payloadStart > len(packet) {
+		return nil
+	}
+	return packet[payloadStart:]
+}
+
+func clonePacket(packet []byte) []byte {
+	out := make([]byte, 188)
+	copy(out, packet[:188])
+	return out
+}
+
+func stripRTPWithSeq(data []byte) (uint16, []byte, error) {
+	if len(data) < tsutil.RTPHeaderMinLen {
+		return 0, nil, fmt.Errorf("short rtp packet")
+	}
+	seq := uint16(data[2])<<8 | uint16(data[3])
+	payload, err := tsutil.StripRTP(data)
+	if err != nil {
+		return 0, nil, err
+	}
+	return seq, payload, nil
+}
+
+func splitTSPackets(data []byte, cleaner *rawTSCleaner) ([]byte, []byte) {
+	idx := findTSSync(data)
 	if idx < 0 {
 		if len(data) > 187 {
+			if cleaner != nil {
+				cleaner.diag.syncLoss += uint64(len(data) - 187)
+			}
 			return nil, data[len(data)-187:]
 		}
 		return nil, data
 	}
-
-	data = data[idx:]
-	packetLen := len(data) / 188 * 188
-	for packetLen > 0 && !validTSPackets(data[:packetLen]) {
-		data = data[1:]
-		idx = -1
-		for i := 0; i < len(data); i++ {
-			if data[i] == 0x47 {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
-			if len(data) > 187 {
-				return nil, data[len(data)-187:]
-			}
-			return nil, data
-		}
-		data = data[idx:]
-		packetLen = len(data) / 188 * 188
+	if idx > 0 && cleaner != nil {
+		cleaner.diag.syncLoss += uint64(idx)
 	}
 
-	return data[:packetLen], data[packetLen:]
+	data = data[idx:]
+	packetCount := len(data) / 188
+	if packetCount == 0 {
+		return nil, data
+	}
+
+	out := make([]byte, 0, packetCount*188)
+	for i := 0; i < packetCount; i++ {
+		packet := data[i*188 : (i+1)*188]
+		if validTSPacket(packet) {
+			out = append(out, packet...)
+		}
+	}
+	return out, data[packetCount*188:]
+}
+
+func findTSSync(data []byte) int {
+	for i := 0; i < len(data); i++ {
+		if data[i] != 0x47 {
+			continue
+		}
+		if i+188 < len(data) && data[i+188] != 0x47 {
+			continue
+		}
+		if i+376 < len(data) && data[i+376] != 0x47 {
+			continue
+		}
+		return i
+	}
+	return -1
 }
 
 func validTSPackets(data []byte) bool {
@@ -398,6 +618,9 @@ func validTSPacket(packet []byte) bool {
 	if adaptationFieldControl == 2 || adaptationFieldControl == 3 {
 		adaptationFieldLength := int(packet[4])
 		if adaptationFieldLength > 183 {
+			return false
+		}
+		if adaptationFieldControl == 3 && 5+adaptationFieldLength > 188 {
 			return false
 		}
 	}
@@ -533,12 +756,9 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 	s.streamFFmpeg(w, r, proto, host, port, "/transcode", []string{
 		"-map", "0:v:0?",
 		"-map", "0:a:0?",
-		"-c:v", "libx264",
-		"-preset", "veryfast",
-		"-tune", "zerolatency",
-		"-vf", "scale=min(1920\\,iw):-2",
-		"-pix_fmt", "yuv420p",
-		"-c:a", "aac",
+		"-c:v", "mpeg2video",
+		"-q:v", "4",
+		"-c:a", "mp2",
 		"-b:a", "128k",
 		"-ac", "2",
 		"-f", "mpegts",
@@ -690,15 +910,7 @@ func (s *Server) writeM3U(w http.ResponseWriter, r *http.Request, pathPrefix str
 
 	host := r.Host
 
-	channels := s.cfg.Channels
-	if s.cfg.PlaylistJSON != "" {
-		loaded, err := config.LoadPlaylistJSON(s.cfg.PlaylistJSON)
-		if err != nil {
-			log.Printf("load playlist_json %s: %v", s.cfg.PlaylistJSON, err)
-		} else {
-			channels = loaded
-		}
-	}
+	channels := s.configuredChannels()
 
 	for _, ch := range channels {
 		proto, addr, port, err := config.ParseStreamURL(ch.URL)
@@ -714,7 +926,7 @@ func (s *Server) writeM3U(w http.ResponseWriter, r *http.Request, pathPrefix str
 			extInf += fmt.Sprintf(" tvg-name=\"%s\"", ch.Name)
 		}
 		if ch.Logo != "" {
-			extInf += fmt.Sprintf(" tvg-logo=\"%s\"", ch.Logo)
+			extInf += fmt.Sprintf(" tvg-logo=\"%s\"", absoluteURL(r, proxiedLogoURL(ch.Logo)))
 		}
 		extInf += fmt.Sprintf(" group-title=\"IPTV\",%s", ch.Name)
 
@@ -829,7 +1041,7 @@ func (s *Server) handleAPIGuide(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) apiChannels() []apiChannel {
+func (s *Server) configuredChannels() []config.ChannelMapping {
 	channels := s.cfg.Channels
 	if s.cfg.PlaylistJSON != "" {
 		loaded, err := config.LoadPlaylistJSON(s.cfg.PlaylistJSON)
@@ -839,12 +1051,159 @@ func (s *Server) apiChannels() []apiChannel {
 			channels = loaded
 		}
 	}
+	return channels
+}
+
+func proxiedLogoPath(raw string) string {
+	if !proxyableLogoURL(raw) {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "/icon/" + hex.EncodeToString(sum[:])
+}
+
+func proxiedLogoURL(raw string) string {
+	return proxiedLogoPath(raw)
+}
+
+func absoluteURL(r *http.Request, path string) string {
+	if !strings.HasPrefix(path, "/") {
+		return path
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if forwarded := r.Header.Get("X-Forwarded-Proto"); forwarded == "http" || forwarded == "https" {
+		scheme = forwarded
+	}
+	return scheme + "://" + r.Host + path
+}
+
+func proxyableLogoURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+func (s *Server) logoURLByProxyKey(key string) (string, bool) {
+	for _, ch := range s.configuredChannels() {
+		if ch.Logo == "" || !proxyableLogoURL(ch.Logo) {
+			continue
+		}
+		if strings.TrimPrefix(proxiedLogoPath(ch.Logo), "/icon/") == key {
+			return ch.Logo, true
+		}
+	}
+	return "", false
+}
+
+func (s *Server) handleIconProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	key := strings.TrimPrefix(r.URL.Path, "/icon/")
+	if !safeIconKey(key) {
+		http.Error(w, "invalid icon id", http.StatusBadRequest)
+		return
+	}
+	logoURL, ok := s.logoURLByProxyKey(key)
+	if !ok {
+		http.Error(w, "icon not found", http.StatusNotFound)
+		return
+	}
+
+	cachePath := filepath.Join(os.TempDir(), "multicast-relay", "icon-cache", key)
+	if info, err := os.Stat(cachePath); err == nil && time.Since(info.ModTime()) < iconCacheMaxAge {
+		serveCachedIcon(w, r, cachePath)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), iconFetchTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, logoURL, nil)
+	if err != nil {
+		http.Error(w, "invalid icon url", http.StatusBadRequest)
+		return
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		if _, statErr := os.Stat(cachePath); statErr == nil {
+			serveCachedIcon(w, r, cachePath)
+			return
+		}
+		http.Error(w, "fetch icon failed", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		http.Error(w, "fetch icon failed", http.StatusBadGateway)
+		return
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, iconMaxBytes+1))
+	if err != nil {
+		http.Error(w, "read icon failed", http.StatusBadGateway)
+		return
+	}
+	if len(data) > iconMaxBytes {
+		http.Error(w, "icon too large", http.StatusBadGateway)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0755); err == nil {
+		if writeErr := os.WriteFile(cachePath, data, 0644); writeErr != nil {
+			log.Printf("cache icon %s: %v", key, writeErr)
+		}
+	} else {
+		log.Printf("create icon cache dir: %v", err)
+	}
+	serveIconBytes(w, r, data)
+}
+
+func safeIconKey(key string) bool {
+	if len(key) != sha256.Size*2 {
+		return false
+	}
+	for _, r := range key {
+		if (r >= 'a' && r <= 'f') || (r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func serveCachedIcon(w http.ResponseWriter, r *http.Request, path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		http.Error(w, "read cached icon failed", http.StatusInternalServerError)
+		return
+	}
+	serveIconBytes(w, r, data)
+}
+
+func serveIconBytes(w http.ResponseWriter, r *http.Request, data []byte) {
+	contentType := http.DetectContentType(data)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		return
+	}
+	w.Write(data)
+}
+
+func (s *Server) apiChannels() []apiChannel {
+	channels := s.configuredChannels()
 	result := make([]apiChannel, 0, len(channels))
 	for _, ch := range channels {
 		result = append(result, apiChannel{
 			Category: ch.Category,
 			ID:       ch.ID,
-			Logo:     ch.Logo,
+			Logo:     proxiedLogoURL(ch.Logo),
 			Name:     ch.Name,
 			URL:      ch.URL,
 		})
