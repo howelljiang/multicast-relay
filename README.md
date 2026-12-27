@@ -66,11 +66,11 @@ sh ./install.sh
 1. **配置网口（LuCI → 服务 → IPTV 组播中继 → 设置 → 基本设置）**
    - **IPTV 组播上游接口**：选择运营商 IPTV WAN 接口（如 `pppoe-itv_wan`）。
    - **启用官方机顶盒共存（内置 IGMP 代理）**：勾选，并在 **官方机顶盒接口 / 网桥** 中选择机顶盒专用网桥（如 `br_itv`）。
-2. **自动获取机顶盒凭据（如使用默认湖南电信 Provider）**
+2. **自动获取机顶盒凭据（使用默认 Provider）**
    - 切到 **「抓包与密钥」** 标签页，开启被动抓包与自动提取，监听接口选机顶盒网桥（如 `br_itv`）；
    - 打开官方机顶盒开机/切几个台（或在 **「嗅探」** 页面导入离线 `.pcap/.pcapng`），系统会自动提取 `userId` / `userToken` / `stbId` / `license` 并写入 `/etc/multicast-relay/providers/default/models.json`；
    - 回到 **「状态」** 页面点击 **「立即刷新频道与节目单」**。
-   - *其他省份/运营商*：可在 `/etc/multicast-relay/providers/<名称>/` 下新增自定义 `provider.js` + `models.json`，详见 [docs/IPTV_PROVIDER_RUNTIME_DESIGN.md](docs/IPTV_PROVIDER_RUNTIME_DESIGN.md)。
+   - *自定义扩展*：可在 `/etc/multicast-relay/providers/<名称>/` 下新增自定义 `provider.js` + `models.json`，详见 [docs/IPTV_PROVIDER_RUNTIME_DESIGN.md](docs/IPTV_PROVIDER_RUNTIME_DESIGN.md)。
 
 ---
 

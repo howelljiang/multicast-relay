@@ -30,10 +30,10 @@ func TestGenerateProviderArtifactsExecute(t *testing.T) {
 	if err := store.Add(record); err != nil {
 		t.Fatalf("add record: %v", err)
 	}
-	if err := store.Confirm(ConfirmRequest{ID: record.ID, ProviderName: "hunan", Type: "playlist", FieldMapping: map[string]string{"id": "channelId", "name": "channelName", "url": "playUrl"}}); err != nil {
+	if err := store.Confirm(ConfirmRequest{ID: record.ID, ProviderName: "sample", Type: "playlist", FieldMapping: map[string]string{"id": "channelId", "name": "channelName", "url": "playUrl"}}); err != nil {
 		t.Fatalf("confirm: %v", err)
 	}
-	result, err := store.Generate(GenerateRequest{ProviderName: "hunan"})
+	result, err := store.Generate(GenerateRequest{ProviderName: "sample"})
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
@@ -52,13 +52,13 @@ func TestGenerateProviderArtifactsExecute(t *testing.T) {
 		t.Fatalf("unexpected snippets: %+v", snippets)
 	}
 
-	script := provider.Script{Name: "hunan", Source: result.ProviderJS}
+	script := provider.Script{Name: "sample", Source: result.ProviderJS}
 	runtime := provider.NewScriptRuntime([]provider.Script{script})
-	meta, err := runtime.Metadata(context.Background(), "hunan")
+	meta, err := runtime.Metadata(context.Background(), "sample")
 	if err != nil {
 		t.Fatalf("metadata: %v", err)
 	}
-	if meta.Provider != "hunan" {
+	if meta.Provider != "sample" {
 		t.Fatalf("unexpected metadata: %+v", meta)
 	}
 }

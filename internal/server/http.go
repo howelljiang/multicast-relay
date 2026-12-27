@@ -165,7 +165,7 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 	// HLS segment serving
 	mux.HandleFunc("/hls/", s.handleHLS)
 
-	// Replay & Catchup proxy (Hunan Telecom / Provider replay HLS & TS)
+	// Replay & Catchup proxy (Provider replay HLS & TS)
 	mux.HandleFunc("/replay/", s.handleReplay)
 	mux.HandleFunc("/catchup/", s.handleCatchup)
 

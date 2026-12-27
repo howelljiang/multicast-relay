@@ -195,8 +195,8 @@ Provider JS 是运营商接口定义的核心文件。
 ```javascript
 export default {
   metadata: {
-    provider: "hunan",
-    name: "湖南 IPTV"
+    provider: "example",
+    name: "Example IPTV"
   },
 
   models: {

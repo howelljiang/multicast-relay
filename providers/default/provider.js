@@ -1,7 +1,7 @@
 export default {
   metadata: {
     provider: "default",
-    name: "湖南电信 IPTV"
+    name: "Default IPTV Provider"
   },
 
   models: {
