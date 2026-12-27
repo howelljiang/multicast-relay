@@ -18,6 +18,7 @@ const epgDays = document.getElementById('epg-days');
 const epgList = document.getElementById('epg-list');
 
 let currentStream = null;
+let isPlayingReplay = false;
 let currentChannelKey = '';
 let channels = [];
 let ffmpegProfiles = [];
@@ -123,7 +124,8 @@ function setActiveChannel() {
 }
 
 function playFirstChannel() {
-  if (currentStream || !channels.length) return;
+  if (currentStream || isPlayingReplay || !channels.length) return;
+  if (new URLSearchParams(window.location.search).get('replay')) return;
   const pageChannelID = getChannelIDFromPageURL();
   if (pageChannelID) {
     const resolved = resolveChannelID(pageChannelID);
@@ -290,14 +292,15 @@ function renderEPGPrograms(channel, guide, date) {
 
 function playReplayURL(url, label) {
   stop();
+  isPlayingReplay = true;
   const serial = playSerial;
   currentStream = null;
   lastPlaybackTime = 0;
   lastPlaybackProgressAt = Date.now();
   lastConnectAt = Date.now();
   firstFrameSeen = false;
-  streamInfo.textContent = 'REPLAY ' + (label || url);
-  statusEl.textContent = 'Loading replay...';
+  streamInfo.textContent = '回放 ' + (label || url);
+  statusEl.textContent = '正在加载回放…';
   loading.style.display = 'block';
   urlInput.value = url;
 
@@ -312,12 +315,15 @@ function playReplayURL(url, label) {
     hlsPlayer = hls;
     hls.on(Hls.Events.MANIFEST_PARSED, function() {
       if (serial !== playSerial) return;
+      loading.style.display = 'none';
+      statusEl.textContent = '正在回放：' + (label || url);
       video.play().catch(function() {});
     });
     hls.on(Hls.Events.ERROR, function(event, data) {
       if (serial !== playSerial) return;
       if (data && data.fatal) {
-        statusEl.textContent = 'Replay error: ' + (data.details || data.type);
+        loading.style.display = 'none';
+        statusEl.textContent = '回放失败：' + (data.details || data.type);
       }
     });
     hls.loadSource(url);
@@ -853,6 +859,7 @@ function stop() {
     retryTimer = null;
   }
   isReconnecting = false;
+  isPlayingReplay = false;
   stopForReconnect();
 }
 
@@ -1108,9 +1115,13 @@ video.addEventListener('click', function() {
 document.getElementById('btn-play-url').addEventListener('click', function() {
   const url = urlInput.value.trim();
   if (!url) return;
+  if (url.indexOf('/replay/') === 0 || url.indexOf('/catchup/') === 0) {
+    playReplayURL(url, url);
+    return;
+  }
   const stream = getStreamFromURL(url) || streamFromRelayURL(url);
   if (!stream) {
-    statusEl.textContent = 'Invalid stream URL format';
+    statusEl.textContent = '无效的播放地址格式';
     return;
   }
   playStream(stream, true);
