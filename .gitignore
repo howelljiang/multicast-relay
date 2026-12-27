@@ -1,5 +1,6 @@
 # Build outputs
 /multicast-relay
+/dist/
 
 # Local Claude/session state
 /.claude/

@@ -100,6 +100,10 @@ func (m *Manager) cancelSupersededRawHTTPClients(newID string, status RawHTTPCli
 	if err != nil {
 		newHost = status.RemoteAddr
 	}
+	// Never cancel loopback internal consumers (local FFmpeg/HLS/transcode jobs) or concurrent Jellyfin probes.
+	if newHost == "127.0.0.1" || newHost == "::1" {
+		return
+	}
 	var superseded []*rawHTTPClient
 
 	m.rawMu.RLock()

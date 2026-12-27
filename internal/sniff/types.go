@@ -3,24 +3,31 @@ package sniff
 import "time"
 
 type Config struct {
-	Enabled        bool
-	Interface      string
-	OutputDir      string
-	SampleDir      string
-	MaxBodyBytes   int
-	RetentionHours int
+	Enabled             bool
+	Interface           string
+	OutputDir           string
+	SampleDir           string
+	ProviderDir         string
+	ActiveProvider      string
+	MaxBodyBytes        int
+	RetentionHours      int
+	AutoExtractCreds    bool
+	OnCredentialsUpdate func(changes map[string]string)
 }
 
 type Status struct {
-	Enabled         bool      `json:"enabled"`
-	Running         bool      `json:"running"`
-	Interface       string    `json:"interface"`
-	OutputDir       string    `json:"outputDir"`
-	SampleDir       string    `json:"sampleDir"`
-	HTTPRecords     uint64    `json:"httpRecords"`
-	CandidateCount  int       `json:"candidateCount"`
-	LastCandidateAt time.Time `json:"lastCandidateAt,omitempty"`
-	LastError       string    `json:"lastError,omitempty"`
+	Enabled           bool      `json:"enabled"`
+	Running           bool      `json:"running"`
+	Interface         string    `json:"interface"`
+	OutputDir         string    `json:"outputDir"`
+	SampleDir         string    `json:"sampleDir"`
+	AutoExtractCreds  bool      `json:"autoExtractCreds"`
+	HTTPRecords       uint64    `json:"httpRecords"`
+	CandidateCount    int       `json:"candidateCount"`
+	CredentialUpdates uint64    `json:"credentialUpdates"`
+	LastCandidateAt   time.Time `json:"lastCandidateAt,omitempty"`
+	LastCredentialAt  time.Time `json:"lastCredentialAt,omitempty"`
+	LastError         string    `json:"lastError,omitempty"`
 }
 
 type HTTPRecord struct {
@@ -88,10 +95,32 @@ type GenerateRequest struct {
 }
 
 type GenerateResult struct {
-	ProviderName   string            `json:"providerName"`
-	Files          map[string]string `json:"files"`
-	ChannelsScript string            `json:"channelsScript,omitempty"`
-	EPGScript      string            `json:"epgScript,omitempty"`
+	ProviderName string            `json:"providerName"`
+	Files        map[string]string `json:"files"`
+	ProviderJS   string            `json:"providerJs,omitempty"`
+	ModelsJSON   string            `json:"modelsJson,omitempty"`
+	MetadataJSON string            `json:"metadataJson,omitempty"`
+	SnippetsJSON string            `json:"snippetsJson,omitempty"`
+}
+
+type Snippet struct {
+	ID                string            `json:"id"`
+	Title             string            `json:"title"`
+	Method            string            `json:"method"`
+	Path              string            `json:"path"`
+	Category          string            `json:"category"`
+	Tags              []string          `json:"tags"`
+	Description       string            `json:"description,omitempty"`
+	SnippetFile       string            `json:"snippetFile"`
+	UsedByStandardAPI string            `json:"usedByStandardApi,omitempty"`
+	Params            []SnippetParam    `json:"params,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	ResponseSample    string            `json:"responseSample,omitempty"`
+}
+
+type SnippetParam struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
 }
 
 type ProviderTemplate struct {

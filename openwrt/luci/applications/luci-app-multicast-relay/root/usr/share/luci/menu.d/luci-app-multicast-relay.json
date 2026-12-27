@@ -1,6 +1,6 @@
 {
   "admin/services/multicast_relay": {
-    "title": "IPTV Relay",
+    "title": "IPTV 组播中继",
     "order": 45,
     "action": {
       "type": "alias",
@@ -12,7 +12,7 @@
     }
   },
   "admin/services/multicast_relay/status": {
-    "title": "Status",
+    "title": "状态",
     "order": 10,
     "action": {
       "type": "view",
@@ -20,32 +20,40 @@
     }
   },
   "admin/services/multicast_relay/settings": {
-    "title": "Settings",
-    "order": 20,
+    "title": "设置",
+    "order": 50,
     "action": {
       "type": "view",
       "path": "multicast-relay/settings"
     }
   },
+  "admin/services/multicast_relay/ffmpeg_profiles": {
+    "title": "转码",
+    "order": 40,
+    "action": {
+      "type": "view",
+      "path": "multicast-relay/ffmpeg-profiles"
+    }
+  },
   "admin/services/multicast_relay/channels": {
-    "title": "Channels",
-    "order": 30,
+    "title": "频道",
+    "order": 20,
     "action": {
       "type": "view",
       "path": "multicast-relay/channels"
     }
   },
   "admin/services/multicast_relay/guide": {
-    "title": "Program Guide",
-    "order": 40,
+    "title": "节目",
+    "order": 30,
     "action": {
       "type": "view",
       "path": "multicast-relay/guide"
     }
   },
   "admin/services/multicast_relay/sniff": {
-    "title": "Sniff",
-    "order": 50,
+    "title": "嗅探",
+    "order": 60,
     "action": {
       "type": "view",
       "path": "multicast-relay/sniff"

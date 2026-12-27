@@ -40,7 +40,7 @@ function iconURL(logo, baseURL) {
 	if (!logo)
 		return logo;
 	if (logo.indexOf('/icon/') === 0)
-		return '/cgi-bin/multicast-relay-icon?id=' + encodeURIComponent(logo.slice(6));
+		return '/luci-static/multicast-relay-icons/' + encodeURIComponent(logo.slice(6)) + '.jpg';
 	if (logo.charAt(0) != '/')
 		return logo;
 	return baseURL + logo;

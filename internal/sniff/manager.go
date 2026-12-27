@@ -1,15 +1,12 @@
 package sniff
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"log"
-	"net/http"
+	"os"
 	"os/exec"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +15,7 @@ import (
 type Manager struct {
 	cfg       Config
 	store     *Store
+	creds     *CredentialTracker
 	mu        sync.Mutex
 	running   bool
 	cancel    context.CancelFunc
@@ -26,10 +24,20 @@ type Manager struct {
 }
 
 func NewManager(cfg Config) *Manager {
-	return &Manager{cfg: cfg, store: NewStore(cfg)}
+	if cfg.ActiveProvider == "" {
+		cfg.ActiveProvider = "default"
+	}
+	return &Manager{
+		cfg:   cfg,
+		store: NewStore(cfg),
+		creds: NewCredentialTracker(cfg.OutputDir, cfg.ProviderDir, cfg.ActiveProvider, cfg.OnCredentialsUpdate),
+	}
 }
 
 func (m *Manager) Load() error {
+	if err := m.creds.Load(); err != nil {
+		log.Printf("sniff: load credentials: %v", err)
+	}
 	return m.store.Load()
 }
 
@@ -65,17 +73,29 @@ func (m *Manager) Status() Status {
 	running := m.running
 	lastError := m.lastError
 	m.mu.Unlock()
+	credSummary := m.creds.Summary()
 	return Status{
-		Enabled:         m.cfg.Enabled,
-		Running:         running,
-		Interface:       m.cfg.Interface,
-		OutputDir:       m.cfg.OutputDir,
-		SampleDir:       m.cfg.SampleDir,
-		HTTPRecords:     m.records.Load(),
-		CandidateCount:  m.store.Count(),
-		LastCandidateAt: m.store.LastSeenAt(),
-		LastError:       lastError,
+		Enabled:           m.cfg.Enabled,
+		Running:           running,
+		Interface:         m.cfg.Interface,
+		OutputDir:         m.cfg.OutputDir,
+		SampleDir:         m.cfg.SampleDir,
+		AutoExtractCreds:  m.cfg.AutoExtractCreds,
+		HTTPRecords:       m.records.Load(),
+		CandidateCount:    m.store.Count(),
+		CredentialUpdates: credSummary.UpdateCount,
+		LastCandidateAt:   m.store.LastSeenAt(),
+		LastCredentialAt:  credSummary.UpdatedAt,
+		LastError:         lastError,
 	}
+}
+
+func (m *Manager) Credentials() CredentialSummary {
+	return m.creds.Summary()
+}
+
+func (m *Manager) CredentialsSnapshot() CredentialSnapshot {
+	return m.creds.Snapshot()
 }
 
 func (m *Manager) Candidates() []HTTPRecord {
@@ -98,6 +118,47 @@ func (m *Manager) Generate(req GenerateRequest) (GenerateResult, error) {
 	return m.store.Generate(req)
 }
 
+// ImportResult summarizes an offline PCAP/PCAPNG import run.
+type ImportResult struct {
+	ExchangesParsed   int               `json:"exchangesParsed"`
+	CandidatesAdded   int               `json:"candidatesAdded"`
+	CredentialsDiff   map[string]string `json:"credentialsDiff,omitempty"`
+	CredentialSummary CredentialSummary `json:"credentialSummary"`
+}
+
+// ImportCapture parses a PCAP or PCAPNG stream (e.g. uploaded from LuCI or on-disk file),
+// records candidates, and automatically extracts updated STB credentials.
+func (m *Manager) ImportCapture(r io.Reader, sourceLabel string) (ImportResult, error) {
+	var res ImportResult
+	diff := map[string]string{}
+	assembler := NewStreamAssembler(m.cfg.MaxBodyBytes, func(ex CapturedExchange) {
+		res.ExchangesParsed++
+		added, changes := m.processExchange(ex, sourceLabel)
+		if added {
+			res.CandidatesAdded++
+		}
+		for k, v := range changes {
+			diff[k] = maskSecret(v)
+		}
+	})
+	if err := assembler.ParseCaptureStream(r); err != nil {
+		return res, err
+	}
+	res.CredentialsDiff = diff
+	res.CredentialSummary = m.creds.Summary()
+	return res, nil
+}
+
+// ImportCaptureFile imports a PCAP/PCAPNG file from disk.
+func (m *Manager) ImportCaptureFile(path string) (ImportResult, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	defer f.Close()
+	return m.ImportCapture(f, path)
+}
+
 func (m *Manager) run(ctx context.Context) {
 	defer func() {
 		m.mu.Lock()
@@ -105,7 +166,11 @@ func (m *Manager) run(ctx context.Context) {
 		m.cancel = nil
 		m.mu.Unlock()
 	}()
-	cmd := exec.CommandContext(ctx, "tcpdump", "-i", m.cfg.Interface, "-A", "-s", "0", "-l", "tcp and (port 80 or port 8080 or port 8000 or port 8088)")
+
+	// Use binary PCAP output (-w -) with immediate packet flush (-U) so we perform
+	// real TCP stream reassembly and gzip decompression instead of broken ASCII scraping.
+	filter := "tcp and (port 80 or port 8080 or port 8000 or port 8088 or port 8089 or port 6060)"
+	cmd := exec.CommandContext(ctx, "tcpdump", "-i", m.cfg.Interface, "-U", "-n", "-s", "0", "-w", "-", filter)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		m.setError(err)
@@ -118,7 +183,14 @@ func (m *Manager) run(ctx context.Context) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	m.scanASCII(ctx, stdout)
+
+	assembler := NewStreamAssembler(m.cfg.MaxBodyBytes, func(ex CapturedExchange) {
+		m.processExchange(ex, m.cfg.Interface)
+	})
+	if err := assembler.ParseCaptureStream(stdout); err != nil && ctx.Err() == nil {
+		m.setError(err)
+	}
+
 	select {
 	case err := <-done:
 		if err != nil && ctx.Err() == nil {
@@ -128,143 +200,46 @@ func (m *Manager) run(ctx context.Context) {
 	}
 }
 
-func (m *Manager) scanASCII(ctx context.Context, r io.Reader) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	var requestLines []string
-	var responseLines []string
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		line := scanner.Text()
-		if isHTTPRequestLine(line) {
-			if len(requestLines) > 0 || len(responseLines) > 0 {
-				m.emit(requestLines, responseLines)
+func (m *Manager) processExchange(ex CapturedExchange, source string) (bool, map[string]string) {
+	if ex.Request.Method == "" && ex.Response.Status == 0 {
+		return false, nil
+	}
+	var changes map[string]string
+	if m.cfg.AutoExtractCreds && m.creds != nil {
+		changes = m.creds.Observe(ex)
+		if len(changes) > 0 {
+			keys := make([]string, 0, len(changes))
+			for k := range changes {
+				keys = append(keys, k)
 			}
-			requestLines = []string{line}
-			responseLines = nil
-			continue
-		}
-		if strings.HasPrefix(line, "HTTP/1.") {
-			responseLines = []string{line}
-			continue
-		}
-		if len(responseLines) > 0 {
-			responseLines = append(responseLines, line)
-			continue
-		}
-		if len(requestLines) > 0 {
-			requestLines = append(requestLines, line)
+			log.Printf("sniff: auto-extracted %d updated STB credential/endpoint fields from %s: %v", len(keys), source, keys)
 		}
 	}
-	if len(requestLines) > 0 || len(responseLines) > 0 {
-		m.emit(requestLines, responseLines)
-	}
-	if err := scanner.Err(); err != nil {
-		m.setError(err)
-	}
-}
 
-func (m *Manager) emit(requestLines, responseLines []string) {
-	req := parseRequest(requestLines, m.cfg.MaxBodyBytes)
-	resp := parseResponse(responseLines, m.cfg.MaxBodyBytes)
-	if req.Method == "" && resp.Status == 0 {
-		return
+	now := ex.Timestamp
+	if now.IsZero() {
+		now = time.Now()
 	}
-	now := time.Now()
-	id := HashBody([]byte(fmt.Sprintf("%s\n%s\n%s\n%d", req.Method, req.URL, resp.BodyHash, now.UnixNano())))[:16]
-	record := HTTPRecord{ID: id, FirstSeen: now, LastSeen: now, SourceInterface: m.cfg.Interface, Request: req, Response: resp}
+	id := HashBody([]byte(fmt.Sprintf("%s\n%s\n%s\n%d", ex.Request.Method, ex.Request.URL, ex.Response.BodyHash, now.UnixNano())))[:16]
+	record := HTTPRecord{
+		ID:              id,
+		FirstSeen:       now,
+		LastSeen:        now,
+		SourceInterface: source,
+		Request:         ex.Request,
+		Response:        ex.Response,
+	}
 	record.Classification = Classify(record)
 	RedactRecord(&record)
 	if record.Classification.Type == "unknown" || record.Classification.Confidence < 0.25 {
-		return
+		return false, changes
 	}
 	if err := m.store.Add(record); err != nil {
 		m.setError(err)
-		return
+		return false, changes
 	}
 	m.records.Add(1)
-}
-
-func parseRequest(lines []string, maxBody int) HTTPMessage {
-	if len(lines) == 0 {
-		return HTTPMessage{}
-	}
-	parts := strings.Fields(lines[0])
-	if len(parts) < 2 {
-		return HTTPMessage{}
-	}
-	headers, body := splitHeadersBody(lines[1:])
-	host := headers["Host"]
-	path := parts[1]
-	url := path
-	if host != "" && strings.HasPrefix(path, "/") {
-		url = "http://" + host + path
-	}
-	query := ""
-	if idx := strings.Index(path, "?"); idx >= 0 {
-		query = path[idx+1:]
-	}
-	body = limitString(body, maxBody)
-	return HTTPMessage{Method: parts[0], URL: url, Host: host, Path: path, Query: query, Headers: headers, BodySample: body, BodyHash: HashBody([]byte(body)), BodyBytes: len(body)}
-}
-
-func parseResponse(lines []string, maxBody int) HTTPResponse {
-	if len(lines) == 0 {
-		return HTTPResponse{}
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewBufferString(strings.Join(lines, "\r\n")+"\r\n")), nil)
-	if err != nil {
-		return parseLooseResponse(lines, maxBody)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(maxBody)))
-	headers := map[string]string{}
-	for key, values := range resp.Header {
-		headers[key] = strings.Join(values, ", ")
-	}
-	return HTTPResponse{Status: resp.StatusCode, Headers: headers, ContentType: headers["Content-Type"], BodySample: string(body), BodyHash: HashBody(body), BodyBytes: len(body)}
-}
-
-func parseLooseResponse(lines []string, maxBody int) HTTPResponse {
-	headers, body := splitHeadersBody(lines[1:])
-	status := 0
-	parts := strings.Fields(lines[0])
-	if len(parts) >= 2 {
-		fmt.Sscanf(parts[1], "%d", &status)
-	}
-	body = limitString(body, maxBody)
-	return HTTPResponse{Status: status, Headers: headers, ContentType: headers["Content-Type"], BodySample: body, BodyHash: HashBody([]byte(body)), BodyBytes: len(body)}
-}
-
-func splitHeadersBody(lines []string) (map[string]string, string) {
-	headers := map[string]string{}
-	bodyStart := len(lines)
-	for i, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			bodyStart = i + 1
-			break
-		}
-		if idx := strings.Index(line, ":"); idx > 0 {
-			headers[strings.TrimSpace(line[:idx])] = strings.TrimSpace(line[idx+1:])
-		}
-	}
-	if bodyStart >= len(lines) {
-		return headers, ""
-	}
-	return headers, strings.Join(lines[bodyStart:], "\n")
-}
-
-func isHTTPRequestLine(line string) bool {
-	for _, method := range []string{"GET ", "POST ", "PUT ", "DELETE ", "PATCH "} {
-		if strings.HasPrefix(line, method) && strings.Contains(line, " HTTP/1.") {
-			return true
-		}
-	}
-	return false
+	return true, changes
 }
 
 func limitString(value string, max int) string {

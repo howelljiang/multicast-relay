@@ -1,39 +1,50 @@
 {
-  "luci-app-multicast-relay": {
-    "description": "IPTV Multicast Relay status page access",
-    "read": {
-      "ubus": {
-        "file": [ "list", "stat" ],
-        "luci.multicast-relay": [
-          "stats",
-          "streams",
-          "clients",
-          "channels",
-          "guide",
-          "sniff_status",
-          "sniff_candidates",
-          "sniff_candidate",
-          "sniff_templates",
-          "refresh_status"
-        ],
-        "uci": [ "get" ]
-      },
-      "uci": [ "multicast-relay" ]
-    },
-    "write": {
-      "ubus": {
-        "file": [ "mkdir" ],
-        "luci.multicast-relay": [
-          "refresh",
-          "kick_client",
-          "sniff_start",
-          "sniff_stop",
-          "sniff_confirm",
-          "sniff_generate"
-        ],
-        "uci": [ "add", "apply", "confirm", "delete", "order", "set" ]
-      },
-      "uci": [ "multicast-relay" ]
-    }
-  }
+	"luci-app-multicast-relay": {
+		"description": "IPTV Multicast Relay status and management access",
+		"read": {
+			"ubus": {
+				"file": [ "list", "stat" ],
+				"luci.multicast-relay": [
+					"stats",
+					"streams",
+					"clients",
+					"channels",
+					"guide",
+					"igmp_status",
+					"ffmpeg_capabilities",
+					"jellyfin_info",
+					"sniff_status",
+					"sniff_credentials",
+					"sniff_candidates",
+					"sniff_candidate",
+					"sniff_templates",
+					"refresh_status",
+					"ffmpeg_jobs",
+					"ffmpeg_profiles"
+				],
+				"uci": [ "get" ]
+			},
+			"uci": [ "multicast-relay" ]
+		},
+		"write": {
+			"ubus": {
+				"file": [ "mkdir" ],
+				"luci.multicast-relay": [
+					"refresh",
+					"kick_client",
+					"igmp_start",
+					"igmp_stop",
+					"strm_sync",
+					"providers_reload",
+					"sniff_start",
+					"sniff_stop",
+					"sniff_import",
+					"sniff_confirm",
+					"sniff_generate"
+				],
+				"uci": [ "add", "apply", "confirm", "delete", "order", "set" ]
+			},
+			"uci": [ "multicast-relay" ]
+		}
+	}
 }

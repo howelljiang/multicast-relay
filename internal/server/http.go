@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"embed"
@@ -19,13 +20,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"multicast-relay/internal/codec"
+	"multicast-relay/internal/codecscan"
 	"multicast-relay/internal/config"
-	"multicast-relay/internal/multicast"
+	"multicast-relay/internal/igmpproxy"
+	"multicast-relay/internal/provider"
 	"multicast-relay/internal/refresh"
 	"multicast-relay/internal/sniff"
 	"multicast-relay/internal/stream"
+	"multicast-relay/internal/transcode"
 	"multicast-relay/internal/tsutil"
 )
 
@@ -42,20 +48,74 @@ var webAssets embed.FS
 
 // Server wraps the HTTP server and stream manager.
 type Server struct {
-	http      *http.Server
-	cfg       *config.Config
-	manager   *stream.Manager
-	refresher *refresh.Refresher
-	sniffer   *sniff.Manager
+	http       *http.Server
+	cfg        *config.Config
+	manager    *stream.Manager
+	refresher  *refresh.Refresher
+	sniffer    *sniff.Manager
+	scanner    *codecscan.Scanner
+	providers  *provider.ScriptRuntime
+	igmp       *igmpproxy.Proxy
+	transcoder *transcode.Manager
+	rawHub     *rawTSHub
+	replayKey  []byte
+
+	profileSyncMu       sync.Mutex
+	profileSyncHashes   map[string]string
+	profileSyncInFlight map[string]*profileSyncCall
+
+	workerClientsMu sync.Mutex
+	workerClients   map[string]*workerClient
+}
+
+type workerClient struct {
+	id          string
+	baseURL     string
+	remoteAddr  string
+	connectedAt time.Time
+	lastHash    string
+	send        chan workerEvent
+}
+
+type workerEvent struct {
+	event string
+	data  []byte
+	hash  string
+}
+
+type profileSyncCall struct {
+	done chan struct{}
+	err  error
+}
+
+func newProviderRuntime(cfg *config.Config) *provider.ScriptRuntime {
+	scripts, err := provider.LoadScripts(cfg.ProviderDir)
+	if err != nil {
+		log.Printf("load providers from %s: %v", cfg.ProviderDir, err)
+		return provider.NewScriptRuntime(nil)
+	}
+	return provider.NewScriptRuntime(scripts)
 }
 
 // New creates a new HTTP server with all routes configured.
-func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresher, sniffer *sniff.Manager) (*Server, error) {
+func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresher, sniffer *sniff.Manager, scanner *codecscan.Scanner, providers *provider.ScriptRuntime, igmp *igmpproxy.Proxy, transcoder *transcode.Manager) (*Server, error) {
+	if providers == nil {
+		providers = newProviderRuntime(cfg)
+	}
 	s := &Server{
-		cfg:       cfg,
-		manager:   manager,
-		refresher: refresher,
-		sniffer:   sniffer,
+		cfg:                 cfg,
+		manager:             manager,
+		refresher:           refresher,
+		sniffer:             sniffer,
+		scanner:             scanner,
+		providers:           providers,
+		igmp:                igmp,
+		transcoder:          transcoder,
+		rawHub:              newRawTSHub(),
+		replayKey:           newReplaySigningKey(),
+		profileSyncHashes:   make(map[string]string),
+		profileSyncInFlight: make(map[string]*profileSyncCall),
+		workerClients:       make(map[string]*workerClient),
 	}
 
 	mux := http.NewServeMux()
@@ -65,12 +125,18 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 	if err != nil {
 		return nil, fmt.Errorf("embed web assets: %w", err)
 	}
+	staticHandler := http.FileServer(http.FS(webFS))
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/channel/", s.handleChannelURL)
 	mux.HandleFunc("/icon/", s.handleIconProxy)
-	mux.Handle("/", http.FileServer(http.FS(webFS)))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if s.maybeHandleDynamicProfile(w, r) {
+			return
+		}
+		staticHandler.ServeHTTP(w, r)
+	})
 
 	// udpxy-style stream URLs
 	mux.HandleFunc("/udp/", func(w http.ResponseWriter, r *http.Request) {
@@ -99,12 +165,30 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 	// HLS segment serving
 	mux.HandleFunc("/hls/", s.handleHLS)
 
-	// M3U playlist and XMLTV EPG
+	// Replay & Catchup proxy (Hunan Telecom / Provider replay HLS & TS)
+	mux.HandleFunc("/replay/", s.handleReplay)
+	mux.HandleFunc("/catchup/", s.handleCatchup)
+
+	// M3U playlists and XMLTV EPG (Jellyfin & VLC)
 	mux.HandleFunc("/playlist.m3u", s.handleM3U)
+	mux.HandleFunc("/playlist-ffmpeg.m3u", func(w http.ResponseWriter, r *http.Request) {
+		s.writeM3U(w, r, "/ffmpeg")
+	})
+	mux.HandleFunc("/playlist-transcode.m3u", func(w http.ResponseWriter, r *http.Request) {
+		s.writeM3U(w, r, "/transcode")
+	})
 	mux.HandleFunc("/playlist-hls.m3u", s.handleHLSM3U)
-	mux.HandleFunc("/playlist-hls-compat.m3u", s.handleHLSCompatM3U)
-	mux.HandleFunc("/playlist-hls-fmp4.m3u", s.handleHLSFMP4M3U)
+	mux.HandleFunc("/playlist-replay.m3u", s.handleReplayM3U)
+	mux.HandleFunc("/channels.json", s.handleChannelsJSON)
 	mux.HandleFunc("/epg.xml", s.handleEPG)
+
+	for _, profile := range s.ffmpegProfiles() {
+		path := "/" + profile.Name + ".m3u"
+		profileName := profile.Name
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			s.writeM3U(w, r, "/"+profileName)
+		})
+	}
 
 	// API endpoints
 	mux.HandleFunc("/api/streams", s.handleAPIStreams)
@@ -113,11 +197,27 @@ func New(cfg *config.Config, manager *stream.Manager, refresher *refresh.Refresh
 	mux.HandleFunc("/api/clients/kick", s.handleAPIKickClient)
 	mux.HandleFunc("/api/channels", s.handleAPIChannels)
 	mux.HandleFunc("/api/guide", s.handleAPIGuide)
+	mux.HandleFunc("/api/ffmpeg/capabilities", s.handleAPIFFmpegCapabilities)
+	mux.HandleFunc("/api/ffmpeg/profiles", s.handleAPIFFmpegProfiles)
+	mux.HandleFunc("/api/ffmpeg/jobs", s.handleAPIFFmpegJobs)
+	mux.HandleFunc("/api/igmp/status", s.handleAPIIGMPStatus)
+	mux.HandleFunc("/api/igmp/start", s.handleAPIIGMPStart)
+	mux.HandleFunc("/api/igmp/stop", s.handleAPIIGMPStop)
+	mux.HandleFunc("/api/jellyfin/info", s.handleAPIJellyfinInfo)
+	mux.HandleFunc("/api/strm/sync", s.handleAPISTRMSync)
+	mux.HandleFunc("/api/workers/register", s.handleAPIWorkerRegister)
+	mux.HandleFunc("/api/workers/events", s.handleAPIWorkerEvents)
 	mux.HandleFunc("/api/refresh", s.handleAPIRefresh)
 	mux.HandleFunc("/api/refresh/status", s.handleAPIRefreshStatus)
+	mux.HandleFunc("/api/providers", s.handleAPIProviders)
+	mux.HandleFunc("/api/providers/reload", s.handleAPIProvidersReload)
+	mux.HandleFunc("/api/providers/", s.handleAPIProvider)
+	mux.HandleFunc("/api/iptv/", s.handleAPIIPTV)
 	mux.HandleFunc("/api/sniff/status", s.handleAPISniffStatus)
 	mux.HandleFunc("/api/sniff/start", s.handleAPISniffStart)
 	mux.HandleFunc("/api/sniff/stop", s.handleAPISniffStop)
+	mux.HandleFunc("/api/sniff/credentials", s.handleAPISniffCredentials)
+	mux.HandleFunc("/api/sniff/import", s.handleAPISniffImport)
 	mux.HandleFunc("/api/sniff/candidates", s.handleAPISniffCandidates)
 	mux.HandleFunc("/api/sniff/confirm", s.handleAPISniffConfirm)
 	mux.HandleFunc("/api/sniff/templates", s.handleAPISniffTemplates)
@@ -245,7 +345,8 @@ func (s *Server) handleStreamURL(w http.ResponseWriter, r *http.Request, proto s
 	w.Write(playerHTML)
 }
 
-// handleRawTS streams multicast MPEG-TS bytes directly over HTTP.
+// handleRawTS streams multicast MPEG-TS bytes over HTTP via the shared keyframe-buffered hub
+// so clients (Jellyfin, VLC, local VAAPI transcoder) get instant first-frame startup.
 func (s *Server) handleRawTS(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/ts/")
 	parts := strings.SplitN(path, "/", 2)
@@ -271,32 +372,33 @@ func (s *Server) handleRawTS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reader, err := multicast.NewReader(host, port, s.cfg.MulticastInterface, s.cfg.SocketBufferSize)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("create reader: %v", err), http.StatusInternalServerError)
-		return
-	}
-	defer reader.Close()
+	s.serveRawTS(w, r, proto, host, port, "/ts")
+}
 
+func (s *Server) serveRawTS(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	go func() {
-		<-ctx.Done()
-		reader.Close()
-	}()
+
 	clientID, ok := s.manager.RegisterRawHTTPClient(stream.RawHTTPClientInfo{
 		Proto:      proto,
 		Addr:       host,
 		Port:       port,
 		RemoteAddr: r.RemoteAddr,
 		UserAgent:  r.UserAgent(),
-		Endpoint:   "/ts",
+		Endpoint:   endpoint,
 	}, cancel)
 	if !ok {
 		http.Error(w, "too many clients", http.StatusServiceUnavailable)
 		return
 	}
 	defer s.manager.UnregisterRawHTTPClient(clientID)
+
+	hubStream, sub, burst, err := s.rawHub.Subscribe(proto, host, port, s.cfg.MulticastInterface, s.cfg.SocketBufferSize)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("create reader: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer hubStream.Unsubscribe(sub)
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -308,52 +410,34 @@ func (s *Server) handleRawTS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
 
-	var tsBuf []byte
-	cleaner := newRawTSCleaner(proto, fmt.Sprintf("%s:%s:%d", proto, host, port))
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		data, err := reader.ReadPacketTimeout(rawTSReadTimeout)
-		if err != nil {
-			if err == multicast.ErrReadTimeout {
-				log.Printf("raw ts %s:%s:%d: no packets for %s, reconnecting", proto, host, port, rawTSReadTimeout)
-				newReader, err := multicast.NewReader(host, port, s.cfg.MulticastInterface, s.cfg.SocketBufferSize)
-				if err != nil {
-					log.Printf("raw ts %s:%s:%d: reconnect failed: %v", proto, host, port, err)
-					time.Sleep(time.Second)
-					continue
-				}
-				reader.Close()
-				reader = newReader
-				continue
-			}
-			log.Printf("raw ts %s:%s:%d: read error: %v", proto, host, port, err)
-			return
-		}
-		if cleaned := cleaner.feed(data); len(cleaned) > 0 {
-			tsBuf = append(tsBuf, cleaned...)
-		} else {
-			continue
-		}
-
-		packets, rest := splitTSPackets(tsBuf, cleaner)
-		tsBuf = rest
-		packets = cleaner.cleanPackets(packets)
-		if len(packets) == 0 {
-			continue
-		}
-		n, err := w.Write(packets)
+	if len(burst) > 0 {
+		n, err := w.Write(burst)
 		if err != nil {
 			return
 		}
 		s.manager.AddRawHTTPClientBytes(clientID, n)
-		flusher.Flush()
+	}
+	flusher.Flush()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case packets, ok := <-sub.ch:
+			if !ok {
+				return
+			}
+			if len(packets) == 0 {
+				continue
+			}
+			n, err := w.Write(packets)
+			if err != nil {
+				return
+			}
+			s.manager.AddRawHTTPClientBytes(clientID, n)
+			flusher.Flush()
+		}
 	}
 }
 
@@ -670,12 +754,26 @@ func (s *Server) ffmpegInputBaseURL(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-func (s *Server) proxyFFmpegWorker(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string) {
-	s.proxyFFmpegWorkerPath(w, r, proto, host, port, endpoint, "", "")
+func (s *Server) lookupScanByStream(proto, host string, port int) (codecscan.Result, bool) {
+	if s.scanner == nil {
+		return codecscan.Result{}, false
+	}
+	return s.scanner.Lookup(fmt.Sprintf("%s://%s:%d", proto, host, port))
 }
 
-func (s *Server) proxyFFmpegWorkerPath(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string, suffix string, forcedProfile string) {
-	workerBase := strings.TrimRight(s.cfg.FFmpegWorkerURL, "/")
+func (s *Server) proxyFFmpegWorker(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string) {
+	s.proxyFFmpegWorkerPath(w, r, proto, host, port, endpoint, "", "", "")
+}
+
+func (s *Server) proxyFFmpegWorkerPath(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string, suffix string, forcedProfile string, workerOverride string) {
+	s.proxyFFmpegWorkerPathRetry(w, r, proto, host, port, endpoint, suffix, forcedProfile, workerOverride, false)
+}
+
+func (s *Server) proxyFFmpegWorkerPathRetry(w http.ResponseWriter, r *http.Request, proto, host string, port int, endpoint string, suffix string, forcedProfile string, workerOverride string, retried bool) {
+	workerBase := strings.TrimRight(workerOverride, "/")
+	if workerBase == "" {
+		workerBase = strings.TrimRight(s.cfg.FFmpegWorkerURL, "/")
+	}
 	if workerBase == "" {
 		if s.cfg.FFmpegFallbackDirect {
 			http.Redirect(w, r, fmt.Sprintf("/ts/%s/%s:%d", proto, host, port), http.StatusTemporaryRedirect)
@@ -702,10 +800,29 @@ func (s *Server) proxyFFmpegWorkerPath(w http.ResponseWriter, r *http.Request, p
 		req.URL.Path = targetPath
 		query := url.Values{}
 		query.Set("input", inputURL)
-		if forcedProfile != "" {
-			query.Set("profile", forcedProfile)
-		} else if profile := r.URL.Query().Get("profile"); profile != "" {
-			query.Set("profile", profile)
+		requestedProfile := forcedProfile
+		if requestedProfile == "" {
+			requestedProfile = r.URL.Query().Get("profile")
+		}
+		if requestedProfile != "" {
+			query.Set("profile", requestedProfile)
+		}
+		if scan, ok := s.lookupScanByStream(proto, host, port); ok && scan.Status == codecscan.StatusOK && scan.Codec != nil {
+			if scan.Codec.VideoCodec != "" {
+				query.Set("source_video_codec", scan.Codec.VideoCodec)
+			}
+			if scan.Codec.AudioCodec != "" {
+				query.Set("source_audio_codec", scan.Codec.AudioCodec)
+			}
+			if scan.Codec.Width > 0 {
+				query.Set("source_width", strconv.Itoa(scan.Codec.Width))
+			}
+			if scan.Codec.Height > 0 {
+				query.Set("source_height", strconv.Itoa(scan.Codec.Height))
+			}
+			if scan.Codec.Interlaced {
+				query.Set("source_interlaced", "1")
+			}
 		}
 		req.URL.RawQuery = query.Encode()
 		req.Host = workerURL.Host
@@ -716,6 +833,7 @@ func (s *Server) proxyFFmpegWorkerPath(w http.ResponseWriter, r *http.Request, p
 		}
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
+		s.invalidateProfileSync(workerBase)
 		log.Printf("ffmpeg worker %s %s:%s:%d: %v", endpoint, proto, host, port, err)
 		if s.cfg.FFmpegFallbackDirect {
 			http.Redirect(w, r, fmt.Sprintf("/ts/%s/%s:%d", proto, host, port), http.StatusTemporaryRedirect)
@@ -723,7 +841,77 @@ func (s *Server) proxyFFmpegWorkerPath(w http.ResponseWriter, r *http.Request, p
 		}
 		http.Error(w, "ffmpeg worker unavailable", http.StatusBadGateway)
 	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		requestedProfile := forcedProfile
+		if requestedProfile == "" {
+			requestedProfile = r.URL.Query().Get("profile")
+		}
+		if retried || requestedProfile == "" || resp.StatusCode < 400 || endpoint != "/hls" {
+			return nil
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if !isProfileWorkerError(resp.StatusCode, body) {
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			resp.ContentLength = int64(len(body))
+			return nil
+		}
+		log.Printf("ffmpeg worker profile sync retry worker=%s profile=%s status=%d body=%q", workerBase, requestedProfile, resp.StatusCode, strings.TrimSpace(string(body)))
+		s.invalidateProfileSync(workerBase)
+		if !s.pushProfilesToConnectedWorker(workerBase, true) {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			if err := s.forceSyncProfilesToWorker(ctx, workerBase); err != nil {
+				resp.Body = io.NopCloser(bytes.NewReader(body))
+				resp.ContentLength = int64(len(body))
+				log.Printf("sync ffmpeg profiles to %s: %v", workerBase, err)
+				return nil
+			}
+		} else {
+			time.Sleep(200 * time.Millisecond)
+		}
+		resp.Request = resp.Request.Clone(resp.Request.Context())
+		resp.Request.Header.Set("X-IPTV-Profile-Retry", "1")
+		return fmt.Errorf("retry profile-bound worker request")
+	}
+	proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, err error) {
+		if retried || req.Header.Get("X-IPTV-Profile-Retry") != "1" {
+			s.invalidateProfileSync(workerBase)
+			log.Printf("ffmpeg worker %s %s:%s:%d: %v", endpoint, proto, host, port, err)
+			if s.cfg.FFmpegFallbackDirect {
+				http.Redirect(w, r, fmt.Sprintf("/ts/%s/%s:%d", proto, host, port), http.StatusTemporaryRedirect)
+				return
+			}
+			http.Error(w, "ffmpeg worker unavailable", http.StatusBadGateway)
+			return
+		}
+		s.proxyFFmpegWorkerPathRetry(w, r, proto, host, port, endpoint, suffix, forcedProfile, workerOverride, true)
+	}
 	proxy.ServeHTTP(w, r)
+}
+
+func isProfileWorkerError(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusNotFound && status != http.StatusBadGateway {
+		return false
+	}
+	text := strings.ToLower(string(body))
+	return strings.Contains(text, "profile") || strings.Contains(text, "unknown hls")
+}
+
+func isLocalWorker(workerURL string) bool {
+	trimmed := strings.TrimSpace(workerURL)
+	return trimmed == "" || strings.EqualFold(trimmed, "local")
+}
+
+func (s *Server) localTSInputURL(proto, host string, port int) string {
+	return fmt.Sprintf("http://127.0.0.1%s/ts/%s/%s:%d", localListenPort(s.cfg.HTTPListen), proto, host, port)
+}
+
+func (s *Server) sourceInterlaced(proto, host string, port int) bool {
+	if scan, ok := s.lookupScanByStream(proto, host, port); ok && scan.Status == codecscan.StatusOK && scan.Codec != nil {
+		return scan.Codec.Interlaced
+	}
+	return false
 }
 
 func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
@@ -732,8 +920,49 @@ func (s *Server) handleFFmpegRemux(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
+	if isLocalWorker(s.cfg.FFmpegWorkerURL) && s.transcoder != nil && s.transcoder.Available() {
+		sourceLabel := fmt.Sprintf("%s:%s:%d", proto, host, port)
+		s.transcoder.ServeRemuxTS(w, r, sourceLabel, s.localTSInputURL(proto, host, port))
+		return
+	}
 	s.proxyFFmpegWorker(w, r, proto, host, port, "/ffmpeg")
+}
+
+func isUHDText(text string) bool {
+	upper := strings.ToUpper(text)
+	return strings.Contains(upper, "4K") || strings.Contains(upper, "UHD") || strings.Contains(text, "超高清")
+}
+
+func (s *Server) isUHDCodec(proto, host string, port int) bool {
+	if scan, ok := s.lookupScanByStream(proto, host, port); ok && scan.Status == codecscan.StatusOK && scan.Codec != nil {
+		vc := strings.ToLower(strings.TrimSpace(scan.Codec.VideoCodec))
+		if vc == "hevc" || vc == "h265" || scan.Codec.Width >= 3000 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isUHDChannel(ch config.ChannelMapping, proto, host string, port int) bool {
+	if isUHDText(ch.Name) || isUHDText(ch.Category) {
+		return true
+	}
+	return s.isUHDCodec(proto, host, port)
+}
+
+func (s *Server) isUHDStream(proto, host string, port int) bool {
+	if s.isUHDCodec(proto, host, port) {
+		return true
+	}
+	target := fmt.Sprintf("%s://%s:%d", proto, host, port)
+	for _, ch := range s.configuredChannels() {
+		if strings.EqualFold(strings.TrimSpace(ch.URL), target) {
+			if isUHDText(ch.Name) || isUHDText(ch.Category) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
@@ -742,7 +971,31 @@ func (s *Server) handleTranscode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
+	explicitProfile := strings.TrimSpace(r.URL.Query().Get("profile"))
+	// Smart 4K passthrough: unless a specific transcode profile is explicitly requested,
+	// serve 4K/UHD/HEVC channels directly as lossless original MPEG-TS so 4K quality is preserved.
+	if explicitProfile == "" && s.isUHDStream(proto, host, port) {
+		log.Printf("transcode smart passthrough (4K/HEVC original): %s://%s:%d", proto, host, port)
+		s.serveRawTS(w, r, proto, host, port, "/transcode(4k-passthrough)")
+		return
+	}
+	profileName := explicitProfile
+	if profileName == "" {
+		profileName = "hls-h264-1080p-mpegts"
+	}
+	profile, ok := s.profileForName(profileName)
+	workerURL := s.cfg.FFmpegWorkerURL
+	if ok && profile.WorkerURL != "" {
+		workerURL = profile.WorkerURL
+	}
+	if isLocalWorker(workerURL) && s.transcoder != nil && s.transcoder.Available() {
+		if !ok {
+			profile = config.FFmpegProfile{Enabled: true, Name: profileName}
+		}
+		sourceLabel := fmt.Sprintf("%s:%s:%d", proto, host, port)
+		s.transcoder.ServeTranscodeTS(w, r, sourceLabel, s.localTSInputURL(proto, host, port), profile, s.sourceInterlaced(proto, host, port))
+		return
+	}
 	s.proxyFFmpegWorker(w, r, proto, host, port, "/transcode")
 }
 
@@ -790,11 +1043,11 @@ func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHLSCompat(w http.ResponseWriter, r *http.Request) {
-	s.handleHLSWithProfile(w, r, "/hls-compat/", "compat-1080p")
+	s.handleHLSWithProfile(w, r, "/hls-compat/", "hls-h264-1080p-mpegts")
 }
 
 func (s *Server) handleHLSFMP4(w http.ResponseWriter, r *http.Request) {
-	s.handleHLSWithProfile(w, r, "/hls-fmp4/", "remux-fmp4")
+	s.handleHLSWithProfile(w, r, "/hls-fmp4/", "hls-remux-fmp4")
 }
 
 func (s *Server) handleHLSWithProfile(w http.ResponseWriter, r *http.Request, prefix string, profile string) {
@@ -832,8 +1085,41 @@ func (s *Server) handleHLSWithProfile(w http.ResponseWriter, r *http.Request, pr
 		http.Error(w, "invalid port", http.StatusBadRequest)
 		return
 	}
-	if s.cfg.FFmpegWorkerURL != "" {
-		s.proxyFFmpegWorkerPath(w, r, proto, host, port, "/hls", file, profile)
+	requestedProfile := profile
+	if requestedProfile == "" {
+		requestedProfile = r.URL.Query().Get("profile")
+	}
+	if requestedProfile != "" {
+		profileConfig, ok := s.profileForName(requestedProfile)
+		if !ok {
+			http.Error(w, "ffmpeg profile not configured", http.StatusNotFound)
+			return
+		}
+		workerURL := s.workerURLForProfile(profileConfig)
+		if isLocalWorker(workerURL) {
+			if s.transcoder != nil && s.transcoder.Available() {
+				sourceLabel := fmt.Sprintf("%s:%s:%d", proto, host, port)
+				s.transcoder.ServeHLS(w, r, sourceLabel, s.localTSInputURL(proto, host, port), file, profileConfig, s.sourceInterlaced(proto, host, port))
+				return
+			}
+			http.Error(w, "ffmpeg transcoder not available", http.StatusServiceUnavailable)
+			return
+		}
+		// Worker profiles are synced over the worker-initiated management channel.
+		s.proxyFFmpegWorkerPath(w, r, proto, host, port, "/hls", file, requestedProfile, workerURL)
+		return
+	}
+	if !isLocalWorker(s.cfg.FFmpegWorkerURL) {
+		s.proxyFFmpegWorkerPath(w, r, proto, host, port, "/hls", file, "", "")
+		return
+	}
+	if s.transcoder != nil && s.transcoder.Available() {
+		defaultProfile, _ := s.profileForName("hls-h264-1080p-mpegts")
+		if defaultProfile.Name == "" {
+			defaultProfile = config.FFmpegProfile{Enabled: true, Name: "hls-h264-1080p-mpegts", HLSSegmentType: "mpegts", HLSSegmentExt: ".ts"}
+		}
+		sourceLabel := fmt.Sprintf("%s:%s:%d", proto, host, port)
+		s.transcoder.ServeHLS(w, r, sourceLabel, s.localTSInputURL(proto, host, port), file, defaultProfile, s.sourceInterlaced(proto, host, port))
 		return
 	}
 
@@ -893,23 +1179,28 @@ func (s *Server) handleHLSM3U(w http.ResponseWriter, r *http.Request) {
 	s.writeM3U(w, r, "/hls")
 }
 
-func (s *Server) handleHLSCompatM3U(w http.ResponseWriter, r *http.Request) {
-	s.writeM3U(w, r, "/hls-compat")
-}
-
-func (s *Server) handleHLSFMP4M3U(w http.ResponseWriter, r *http.Request) {
-	s.writeM3U(w, r, "/hls-fmp4")
-}
-
 func (s *Server) writeM3U(w http.ResponseWriter, r *http.Request, pathPrefix string) {
-	w.Header().Set("Content-Type", "audio/x-mpegurl")
+	w.Header().Set("Content-Type", "audio/x-mpegurl; charset=utf-8")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	w.Write([]byte("#EXTM3U\n"))
-
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if forwarded := r.Header.Get("X-Forwarded-Proto"); forwarded == "http" || forwarded == "https" {
+		scheme = forwarded
+	}
 	host := r.Host
+	baseURL := fmt.Sprintf("%s://%s", scheme, host)
+
+	w.Write([]byte(fmt.Sprintf("#EXTM3U x-tvg-url=\"%s/epg.xml\"\n", baseURL)))
 
 	channels := s.configuredChannels()
+
+	// Default /playlist.m3u uses direct /ts/ streams so Jellyfin & VLC never hit 302 redirects.
+	streamPrefix := pathPrefix
+	if streamPrefix == "" {
+		streamPrefix = "/ts"
+	}
 
 	for _, ch := range channels {
 		proto, addr, port, err := config.ParseStreamURL(ch.URL)
@@ -917,9 +1208,12 @@ func (s *Server) writeM3U(w http.ResponseWriter, r *http.Request, pathPrefix str
 			continue
 		}
 
-		extInf := fmt.Sprintf("#EXTINF:-1")
+		extInf := "#EXTINF:-1"
 		if ch.ID != "" {
 			extInf += fmt.Sprintf(" tvg-id=\"%s\"", ch.ID)
+		}
+		if ch.Number != "" {
+			extInf += fmt.Sprintf(" tvg-chno=\"%s\"", ch.Number)
 		}
 		if ch.Name != "" {
 			extInf += fmt.Sprintf(" tvg-name=\"%s\"", ch.Name)
@@ -927,28 +1221,55 @@ func (s *Server) writeM3U(w http.ResponseWriter, r *http.Request, pathPrefix str
 		if ch.Logo != "" {
 			extInf += fmt.Sprintf(" tvg-logo=\"%s\"", absoluteURL(r, proxiedLogoURL(ch.Logo)))
 		}
-		extInf += fmt.Sprintf(" group-title=\"IPTV\",%s", ch.Name)
-
-		url := fmt.Sprintf("http://%s%s/%s/%s:%s", host, pathPrefix, proto, addr, port)
-		if pathPrefix == "/hls" || pathPrefix == "/hls-compat" || pathPrefix == "/hls-fmp4" {
-			url += "/index.m3u8"
+		if ch.HasCatchup && ch.ID != "" {
+			catchupSource := fmt.Sprintf("%s/catchup/%s/${(b)yyyyMMddHHmmss}/${(e)yyyyMMddHHmmss}.m3u8", baseURL, ch.ID)
+			extInf += fmt.Sprintf(" catchup=\"default\" catchup-days=\"7\" catchup-source=\"%s\"", catchupSource)
 		}
-		if ch.ID != "" {
-			url += fmt.Sprintf("?channelId=%s", ch.ID)
+		group := config.PrimaryCategory(ch.Category)
+		extInf += fmt.Sprintf(" group-title=\"%s\",%s", group, ch.Name)
+
+		streamURL := fmt.Sprintf("%s%s/%s/%s:%s", baseURL, streamPrefix, proto, addr, port)
+		if pathPrefix == "/hls" || strings.HasPrefix(pathPrefix, "/hls-") {
+			streamURL += "/index.m3u8"
 		}
 
 		w.Write([]byte(extInf + "\n"))
-		w.Write([]byte(url + "\n"))
+		w.Write([]byte(streamURL + "\n"))
 	}
 }
 
-// handleEPG generates an XMLTV guide from external EPG JSON files.
+// handleChannelsJSON returns configured channel mappings in the new channels.json shape.
+func (s *Server) handleChannelsJSON(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	channels := make([]provider.Channel, 0, len(s.configuredChannels()))
+	for _, ch := range s.configuredChannels() {
+		channels = append(channels, provider.Channel{ID: ch.ID, Name: ch.Name, Logo: ch.Logo, Group: ch.Category, URL: ch.URL})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if r.Method == http.MethodHead {
+		return
+	}
+	if err := provider.WriteChannelsJSON(w, channels); err != nil {
+		log.Printf("write channels json: %v", err)
+	}
+}
+
+// handleEPG generates an XMLTV guide from external EPG JSON files with local timezone (+0800)
+// and router-proxied channel icons for Jellyfin compatibility.
 func (s *Server) handleEPG(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.PlaylistJSON == "" {
 		http.Error(w, "playlist_json is not configured", http.StatusServiceUnavailable)
 		return
 	}
-	xmltv, err := config.BuildXMLTV(s.cfg.PlaylistJSON, s.cfg.EPGDir)
+	includeAll := r.URL.Query().Get("all") == "1"
+	iconResolver := func(raw string) string {
+		return absoluteURL(r, proxiedLogoURL(raw))
+	}
+	xmltv, err := config.BuildXMLTVWithOptions(s.cfg.PlaylistJSON, s.cfg.EPGDir, iconResolver, includeAll)
 	if err != nil {
 		log.Printf("build epg xml: %v", err)
 		http.Error(w, "EPG not available", http.StatusServiceUnavailable)
@@ -960,12 +1281,16 @@ func (s *Server) handleEPG(w http.ResponseWriter, r *http.Request) {
 }
 
 type apiChannel struct {
-	Category string                `json:"category,omitempty"`
-	ID       string                `json:"id,omitempty"`
-	Logo     string                `json:"logo,omitempty"`
-	Name     string                `json:"name"`
-	URL      string                `json:"url"`
-	Programs []config.GuideProgram `json:"programs,omitempty"`
+	Category           string                `json:"category,omitempty"`
+	ID                 string                `json:"id,omitempty"`
+	Logo               string                `json:"logo,omitempty"`
+	Name               string                `json:"name"`
+	URL                string                `json:"url"`
+	Codec              *codec.CodecInfo      `json:"codec,omitempty"`
+	ScanStatus         string                `json:"scanStatus,omitempty"`
+	ScanError          string                `json:"scanError,omitempty"`
+	RecommendedProfile string                `json:"recommendedProfile,omitempty"`
+	Programs           []config.GuideProgram `json:"programs,omitempty"`
 }
 
 type apiGuide struct {
@@ -973,6 +1298,682 @@ type apiGuide struct {
 	Start    string       `json:"start"`
 	End      string       `json:"end"`
 	Channels []apiChannel `json:"channels"`
+}
+
+type ffmpegProfileAPI struct {
+	Name           string `json:"name"`
+	Label          string `json:"label,omitempty"`
+	Description    string `json:"description,omitempty"`
+	Path           string `json:"path"`
+	HLSSegmentType string `json:"hls_segment_type,omitempty"`
+	HLSSegmentExt  string `json:"hls_segment_ext,omitempty"`
+}
+
+type workerProfilePayload struct {
+	Enabled         bool   `json:"enabled"`
+	Name            string `json:"name"`
+	Label           string `json:"label,omitempty"`
+	Description     string `json:"description,omitempty"`
+	WorkerURL       string `json:"worker_url,omitempty"`
+	FFmpegInputArgs string `json:"ffmpeg_input_args,omitempty"`
+	FFmpegArgs      string `json:"ffmpeg_args,omitempty"`
+	HLSSegmentType  string `json:"hls_segment_type,omitempty"`
+	HLSSegmentExt   string `json:"hls_segment_ext,omitempty"`
+}
+
+func normalizeProfile(profile config.FFmpegProfile) config.FFmpegProfile {
+	switch profile.Name {
+	case "hls-h264-1080p-mpegts":
+		if profile.HLSSegmentType == "" {
+			profile.HLSSegmentType = "mpegts"
+		}
+	case "hls-remux-fmp4", "hls-hevc-4k-fmp4":
+		if profile.HLSSegmentType == "" {
+			profile.HLSSegmentType = "fmp4"
+		}
+	}
+	if profile.HLSSegmentExt == "" {
+		if profile.HLSSegmentType == "fmp4" {
+			profile.HLSSegmentExt = ".m4s"
+		} else if profile.HLSSegmentType == "mpegts" {
+			profile.HLSSegmentExt = ".ts"
+		}
+	}
+	return profile
+}
+
+func (s *Server) profileForName(name string) (config.FFmpegProfile, bool) {
+	profile, ok := s.cfg.FFmpegProfileByName(name)
+	if ok {
+		return normalizeProfile(profile), true
+	}
+	for _, profile := range builtinFFmpegProfiles() {
+		if profile.Name == name {
+			return normalizeProfile(profile), true
+		}
+	}
+	return config.FFmpegProfile{}, false
+}
+
+func (s *Server) ffmpegProfiles() []config.FFmpegProfile {
+	profiles := s.cfg.EnabledFFmpegProfiles()
+	out := make([]config.FFmpegProfile, 0, len(profiles)+3)
+	seen := make(map[string]bool, len(profiles)+3)
+	for _, profile := range profiles {
+		profile = normalizeProfile(profile)
+		if profile.Hidden || seen[profile.Name] {
+			continue
+		}
+		seen[profile.Name] = true
+		out = append(out, profile)
+	}
+	for _, profile := range builtinFFmpegProfiles() {
+		profile = normalizeProfile(profile)
+		if !seen[profile.Name] {
+			seen[profile.Name] = true
+			out = append(out, profile)
+		}
+	}
+	return out
+}
+
+func builtinFFmpegProfiles() []config.FFmpegProfile {
+	return []config.FFmpegProfile{
+		{Enabled: true, Name: "hls-h264-1080p-mpegts", Label: "H.264 1080p VAAPI HLS", Description: "Native Intel VAAPI hardware decode+encode H.264/AAC 1080p MPEG-TS HLS", HLSSegmentType: "mpegts", HLSSegmentExt: ".ts"},
+		{Enabled: true, Name: "hls-remux-fmp4", Label: "Remux fMP4 HLS (4K/HEVC)", Description: "Zero-CPU video stream-copy fMP4 HLS with AAC audio for 4K/HEVC clients", HLSSegmentType: "fmp4", HLSSegmentExt: ".m4s"},
+		{Enabled: true, Name: "hls-remux-ts", Label: "Remux MPEG-TS HLS", Description: "Zero-CPU direct copy MPEG-TS HLS", HLSSegmentType: "mpegts", HLSSegmentExt: ".ts"},
+	}
+}
+
+func (s *Server) workerURLForProfile(profile config.FFmpegProfile) string {
+	if profile.WorkerURL != "" {
+		return strings.TrimRight(profile.WorkerURL, "/")
+	}
+	return strings.TrimRight(s.cfg.FFmpegWorkerURL, "/")
+}
+
+func (s *Server) maybeHandleDynamicProfile(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/")
+	segment, _, _ := strings.Cut(path, "/")
+	if segment == "" || !config.SafeProfileName(segment) {
+		return false
+	}
+	profile, ok := s.profileForName(segment)
+	if !ok {
+		return false
+	}
+	workerURL := s.workerURLForProfile(profile)
+	if isLocalWorker(workerURL) {
+		if s.transcoder == nil || !s.transcoder.Available() {
+			http.Error(w, "native ffmpeg transcoder not available", http.StatusServiceUnavailable)
+			return true
+		}
+		s.handleProfileHLS(w, r, profile, "")
+		return true
+	}
+	s.handleProfileHLS(w, r, profile, workerURL)
+	return true
+}
+
+func (s *Server) handleProfileHLS(w http.ResponseWriter, r *http.Request, profile config.FFmpegProfile, workerURL string) {
+	prefix := "/" + profile.Name + "/"
+	path := strings.TrimPrefix(r.URL.Path, prefix)
+	parts := strings.SplitN(path, "/", 2)
+	if len(parts) < 2 {
+		http.Error(w, "invalid path", http.StatusBadRequest)
+		return
+	}
+	proto := parts[0]
+	if proto != "udp" && proto != "rtp" {
+		http.Error(w, "invalid protocol, expected udp or rtp", http.StatusBadRequest)
+		return
+	}
+	addrPart := parts[1]
+	idx := strings.Index(addrPart, "/")
+	var hostPort, file string
+	if idx >= 0 {
+		hostPort = addrPart[:idx]
+		file = addrPart[idx+1:]
+	} else {
+		hostPort = addrPart
+	}
+	host, portStr, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid address: %v", err), http.StatusBadRequest)
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		http.Error(w, "invalid port", http.StatusBadRequest)
+		return
+	}
+	if isLocalWorker(workerURL) && s.transcoder != nil && s.transcoder.Available() {
+		sourceLabel := fmt.Sprintf("%s:%s:%d", proto, host, port)
+		s.transcoder.ServeHLS(w, r, sourceLabel, s.localTSInputURL(proto, host, port), file, profile, s.sourceInterlaced(proto, host, port))
+		return
+	}
+	s.proxyFFmpegWorkerPath(w, r, proto, host, port, "/hls", file, profile.Name, workerURL)
+}
+
+func (s *Server) syncProfilesToWorker(ctx context.Context, workerURL string) error {
+	return s.syncProfilesToWorkerForce(ctx, workerURL, false)
+}
+
+func (s *Server) forceSyncProfilesToWorker(ctx context.Context, workerURL string) error {
+	return s.syncProfilesToWorkerForce(ctx, workerURL, true)
+}
+
+func (s *Server) syncProfilesToWorkerForce(ctx context.Context, workerURL string, force bool) error {
+	workerURL = strings.TrimRight(workerURL, "/")
+	profiles, payload, hash, err := s.profilePayloadForWorker(workerURL)
+	if err != nil {
+		return err
+	}
+	if len(profiles) == 0 {
+		return nil
+	}
+
+	key := workerURL + "\x00" + hash
+	s.profileSyncMu.Lock()
+	if !force && s.profileSyncHashes[workerURL] == hash {
+		s.profileSyncMu.Unlock()
+		return nil
+	}
+	if call := s.profileSyncInFlight[key]; call != nil {
+		s.profileSyncMu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	call := &profileSyncCall{done: make(chan struct{})}
+	s.profileSyncInFlight[key] = call
+	s.profileSyncMu.Unlock()
+
+	call.err = s.putProfilesToWorker(ctx, workerURL, payload)
+
+	s.profileSyncMu.Lock()
+	if call.err == nil {
+		s.profileSyncHashes[workerURL] = hash
+	}
+	delete(s.profileSyncInFlight, key)
+	close(call.done)
+	s.profileSyncMu.Unlock()
+	return call.err
+}
+
+func (s *Server) putProfilesToWorker(ctx context.Context, workerURL string, payload []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, workerURL+"/api/profiles", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("worker returned %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func (s *Server) invalidateProfileSync(workerURL string) {
+	workerURL = strings.TrimRight(workerURL, "/")
+	if workerURL == "" {
+		return
+	}
+	s.profileSyncMu.Lock()
+	delete(s.profileSyncHashes, workerURL)
+	s.profileSyncMu.Unlock()
+}
+
+func (s *Server) profilesForWorker(workerURL string) []workerProfilePayload {
+	workerURL = strings.TrimRight(workerURL, "/")
+	profiles := s.ffmpegProfiles()
+	payload := make([]workerProfilePayload, 0, len(profiles))
+	for _, profile := range profiles {
+		profile = normalizeProfile(profile)
+		if s.workerURLForProfile(profile) != workerURL {
+			continue
+		}
+		payload = append(payload, workerProfilePayload{
+			Enabled:         profile.Enabled,
+			Name:            profile.Name,
+			Label:           profile.Label,
+			Description:     profile.Description,
+			WorkerURL:       profile.WorkerURL,
+			FFmpegInputArgs: profile.FFmpegInputArgs,
+			FFmpegArgs:      profile.FFmpegArgs,
+			HLSSegmentType:  profile.HLSSegmentType,
+			HLSSegmentExt:   profile.HLSSegmentExt,
+		})
+	}
+	sort.Slice(payload, func(i, j int) bool {
+		return payload[i].Name < payload[j].Name
+	})
+	return payload
+}
+
+func (s *Server) profilePayloadForWorker(workerURL string) ([]workerProfilePayload, []byte, string, error) {
+	profiles := s.profilesForWorker(workerURL)
+	payload, err := json.Marshal(profiles)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	sum := sha256.Sum256(payload)
+	hash := hex.EncodeToString(sum[:])
+	return profiles, payload, hash, nil
+}
+
+func (s *Server) handleAPIWorkerRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	workerID, baseURL := workerIdentityFromRequest(r)
+	profiles, _, hash, err := s.profilePayloadForWorker(baseURL)
+	if err != nil {
+		http.Error(w, "profile payload failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("ETag", `"`+hash+`"`)
+	log.Printf("worker registered id=%s base_url=%s remote=%s profiles=%d", workerID, baseURL, r.RemoteAddr, len(profiles))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"worker_id": workerID,
+		"base_url":  baseURL,
+		"hash":      hash,
+		"profiles":  profiles,
+	}); err != nil {
+		log.Printf("write worker register response: %v", err)
+	}
+}
+
+func (s *Server) handleAPIWorkerEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	workerID, baseURL := workerIdentityFromRequest(r)
+	client := &workerClient{
+		id:          workerID,
+		baseURL:     baseURL,
+		remoteAddr:  r.RemoteAddr,
+		connectedAt: time.Now(),
+		send:        make(chan workerEvent, 4),
+	}
+	s.registerWorkerClient(client)
+	defer s.unregisterWorkerClient(client)
+
+	header := w.Header()
+	header.Set("Content-Type", "text/event-stream")
+	header.Set("Cache-Control", "no-store")
+	header.Set("Connection", "keep-alive")
+	header.Set("X-Accel-Buffering", "no")
+	log.Printf("worker management connected id=%s base_url=%s remote=%s", workerID, baseURL, r.RemoteAddr)
+	fmt.Fprintf(w, ": connected\n\n")
+	flusher.Flush()
+	s.pushProfilesToWorkerClient(client, true)
+
+	ping := time.NewTicker(20 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			log.Printf("worker management disconnected id=%s base_url=%s remote=%s", workerID, baseURL, r.RemoteAddr)
+			return
+		case event, ok := <-client.send:
+			if !ok {
+				return
+			}
+			if _, err := fmt.Fprintf(w, "event: %s\nid: %s\ndata: %s\n\n", event.event, event.hash, event.data); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-ping.C:
+			if _, err := fmt.Fprintf(w, ": ping %d\n\n", time.Now().Unix()); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func workerIdentityFromRequest(r *http.Request) (string, string) {
+	baseURL := strings.TrimRight(r.URL.Query().Get("base_url"), "/")
+	workerID := strings.TrimSpace(r.URL.Query().Get("id"))
+	if workerID == "" {
+		workerID = baseURL
+	}
+	if workerID == "" {
+		workerID = r.RemoteAddr
+	}
+	return workerID, baseURL
+}
+
+func (s *Server) registerWorkerClient(client *workerClient) {
+	s.workerClientsMu.Lock()
+	if old := s.workerClients[client.id]; old != nil {
+		close(old.send)
+	}
+	s.workerClients[client.id] = client
+	s.workerClientsMu.Unlock()
+}
+
+func (s *Server) unregisterWorkerClient(client *workerClient) {
+	s.workerClientsMu.Lock()
+	if s.workerClients[client.id] == client {
+		delete(s.workerClients, client.id)
+	}
+	s.workerClientsMu.Unlock()
+}
+
+func (s *Server) pushProfilesToWorkerClient(client *workerClient, force bool) bool {
+	_, payload, hash, err := s.profilePayloadForWorker(client.baseURL)
+	if err != nil {
+		log.Printf("worker profile payload id=%s base_url=%s: %v", client.id, client.baseURL, err)
+		return false
+	}
+	if !force && client.lastHash == hash {
+		return true
+	}
+	event := workerEvent{event: "profiles", data: payload, hash: hash}
+	select {
+	case client.send <- event:
+		client.lastHash = hash
+		return true
+	default:
+		log.Printf("worker management slow id=%s base_url=%s", client.id, client.baseURL)
+		close(client.send)
+		return false
+	}
+}
+
+func (s *Server) pushProfilesToConnectedWorker(workerURL string, force bool) bool {
+	workerURL = strings.TrimRight(workerURL, "/")
+	pushed := false
+	s.workerClientsMu.Lock()
+	clients := make([]*workerClient, 0, len(s.workerClients))
+	for _, client := range s.workerClients {
+		if workerURL == "" || client.baseURL == workerURL {
+			clients = append(clients, client)
+		}
+	}
+	s.workerClientsMu.Unlock()
+	for _, client := range clients {
+		if s.pushProfilesToWorkerClient(client, force) {
+			pushed = true
+		}
+	}
+	return pushed
+}
+
+func (s *Server) broadcastProfilesToWorkers(force bool) {
+	s.pushProfilesToConnectedWorker("", force)
+}
+
+// handleAPIFFmpegProfiles returns public profile choices for players.
+func (s *Server) handleAPIFFmpegProfiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	profiles := s.ffmpegProfiles()
+	out := make([]ffmpegProfileAPI, 0, len(profiles))
+	for _, profile := range profiles {
+		out = append(out, ffmpegProfileAPI{
+			Name:           profile.Name,
+			Label:          profile.Label,
+			Description:    profile.Description,
+			Path:           "/" + profile.Name,
+			HLSSegmentType: profile.HLSSegmentType,
+			HLSSegmentExt:  profile.HLSSegmentExt,
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	json.NewEncoder(w).Encode(out)
+}
+
+type workerJobStatus struct {
+	ID        string    `json:"id"`
+	Mode      string    `json:"mode"`
+	Profile   string    `json:"profile,omitempty"`
+	Source    string    `json:"source"`
+	Input     string    `json:"input"`
+	PID       int       `json:"pid,omitempty"`
+	StartTime time.Time `json:"startTime"`
+	Duration  string    `json:"duration"`
+	Executor  string    `json:"executor,omitempty"`
+	Error     string    `json:"error,omitempty"`
+}
+
+func (s *Server) workerURLs() []string {
+	seen := make(map[string]bool)
+	var urls []string
+	add := func(value string) {
+		value = strings.TrimRight(value, "/")
+		if value == "" || seen[value] {
+			return
+		}
+		seen[value] = true
+		urls = append(urls, value)
+	}
+	add(s.cfg.FFmpegWorkerURL)
+	for _, profile := range s.cfg.EnabledFFmpegProfiles() {
+		add(profile.WorkerURL)
+	}
+	return urls
+}
+
+func (s *Server) handleAPIFFmpegJobs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	jobs := make([]workerJobStatus, 0)
+	if s.transcoder != nil {
+		for _, j := range s.transcoder.Jobs() {
+			jobs = append(jobs, workerJobStatus{
+				ID:        j.ID,
+				Mode:      j.Mode,
+				Profile:   j.Profile,
+				Source:    j.Source,
+				Input:     j.Input,
+				PID:       j.PID,
+				StartTime: j.StartTime,
+				Duration:  j.Duration,
+				Executor:  j.Executor,
+			})
+		}
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	for _, workerURL := range s.workerURLs() {
+		if isLocalWorker(workerURL) {
+			continue
+		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, workerURL+"/api/jobs", nil)
+		if err != nil {
+			jobs = append(jobs, workerJobStatus{Executor: workerURL, Error: err.Error()})
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			jobs = append(jobs, workerJobStatus{Executor: workerURL, Error: err.Error()})
+			continue
+		}
+		var workerJobs []workerJobStatus
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&workerJobs)
+		} else {
+			err = fmt.Errorf("worker returned %s", resp.Status)
+		}
+		resp.Body.Close()
+		if err != nil {
+			jobs = append(jobs, workerJobStatus{Executor: workerURL, Error: err.Error()})
+			continue
+		}
+		for _, job := range workerJobs {
+			job.Executor = workerURL
+			jobs = append(jobs, job)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	json.NewEncoder(w).Encode(jobs)
+}
+
+func (s *Server) handleAPIFFmpegCapabilities(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.transcoder == nil {
+		writeJSON(w, transcode.Capabilities{RecommendedMode: "none"})
+		return
+	}
+	writeJSON(w, s.transcoder.Capabilities())
+}
+
+func (s *Server) handleAPIIGMPStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.igmp == nil {
+		writeJSON(w, igmpproxy.Status{})
+		return
+	}
+	writeJSON(w, s.igmp.Status())
+}
+
+func (s *Server) handleAPIIGMPStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.igmp == nil {
+		http.Error(w, "igmp proxy not initialized", http.StatusServiceUnavailable)
+		return
+	}
+	if err := s.igmp.Start(context.Background()); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (s *Server) handleAPIIGMPStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.igmp != nil {
+		s.igmp.Stop()
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAPIProvidersReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := s.providers.Reload(s.cfg.ProviderDir); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAPISTRMSync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.refresher == nil {
+		http.Error(w, "refresher unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	count, err := s.refresher.SyncSTRMLibrary(s.configuredChannels())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"strmFiles": count, "strmDir": s.cfg.STRMDir})
+}
+
+func (s *Server) handleAPIJellyfinInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	base := absoluteURL(r, "")
+	if base == "" {
+		base = "http://" + r.Host
+	}
+	writeJSON(w, map[string]any{
+		"liveM3U":          base + "/playlist.m3u",
+		"ffmpegRemuxM3U":   base + "/playlist-ffmpeg.m3u",
+		"vaapiTranscodeM3U": base + "/playlist-transcode.m3u",
+		"hlsM3U":           base + "/playlist-hls.m3u",
+		"replayM3U":        base + "/playlist-replay.m3u",
+		"epgXML":           base + "/epg.xml",
+		"strmEnabled":      s.cfg.STRMEnabled,
+		"strmDir":          s.cfg.STRMDir,
+	})
+}
+
+func (s *Server) handleAPISniffCredentials(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, s.sniffer.Credentials())
+}
+
+func (s *Server) handleAPISniffImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+		var req struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Path == "" {
+			http.Error(w, "missing capture file path", http.StatusBadRequest)
+			return
+		}
+		res, err := s.sniffer.ImportCaptureFile(req.Path)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, res)
+		return
+	}
+	res, err := s.sniffer.ImportCapture(io.LimitReader(r.Body, 32*1024*1024), "upload")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, res)
 }
 
 // handleAPIStreams returns active stream information as JSON.
@@ -997,6 +1998,13 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAPIGuide returns guide data grouped by channel for one local date.
+// Supports optional query parameters:
+//   - date=YYYY-MM-DD
+//   - channel=<channelId> (returns single channel)
+//   - category=<name>
+//   - q=<search>
+//   - page=<1-based> & pageSize=<n> (keeps ubus/rpcd payload well below 1MB)
+//   - compact=1 (omits verbose fields not needed by LuCI grid)
 func (s *Server) handleAPIGuide(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1018,14 +2026,60 @@ func (s *Server) handleAPIGuide(w http.ResponseWriter, r *http.Request) {
 	}
 	dayEnd := day.Add(24 * time.Hour)
 
-	channels := s.apiChannels()
+	channelFilter := strings.TrimSpace(r.URL.Query().Get("channel"))
+	categoryFilter := strings.TrimSpace(r.URL.Query().Get("category"))
+	searchQuery := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	compact := r.URL.Query().Get("compact") == "1"
+	page := atoiDefault(r.URL.Query().Get("page"), 0)
+	pageSize := atoiDefault(r.URL.Query().Get("pageSize"), 0)
+
+	allChannels := s.apiChannels()
+	filtered := make([]apiChannel, 0, len(allChannels))
+	for _, ch := range allChannels {
+		if channelFilter != "" && ch.ID != channelFilter {
+			continue
+		}
+		if categoryFilter != "" && !strings.Contains(ch.Category, categoryFilter) {
+			continue
+		}
+		if searchQuery != "" &&
+			!strings.Contains(strings.ToLower(ch.Name), searchQuery) &&
+			!strings.Contains(strings.ToLower(ch.ID), searchQuery) {
+			continue
+		}
+		filtered = append(filtered, ch)
+	}
+
+	totalChannels := len(filtered)
+	channels := filtered
+	if page > 0 && pageSize > 0 {
+		start := (page - 1) * pageSize
+		if start > len(filtered) {
+			start = len(filtered)
+		}
+		end := start + pageSize
+		if end > len(filtered) {
+			end = len(filtered)
+		}
+		channels = filtered[start:end]
+	}
+
 	if s.cfg.EPGDir != "" {
 		for i := range channels {
 			id := channels[i].ID
 			if id == "" || strings.ContainsAny(id, `/\\`) {
 				continue
 			}
-			programs, err := config.LoadGuidePrograms(filepath.Join(s.cfg.EPGDir, id+"_epg.json"), id, day, dayEnd)
+			var programs []config.GuideProgram
+			if compact {
+				programs, err = config.LoadGuideProgramsCompact(filepath.Join(s.cfg.EPGDir, id+"_epg.json"), id, day, dayEnd)
+				channels[i].Codec = nil
+				channels[i].ScanStatus = ""
+				channels[i].ScanError = ""
+				channels[i].RecommendedProfile = ""
+			} else {
+				programs, err = config.LoadGuidePrograms(filepath.Join(s.cfg.EPGDir, id+"_epg.json"), id, day, dayEnd)
+			}
 			if err != nil {
 				continue
 			}
@@ -1035,11 +2089,14 @@ func (s *Server) handleAPIGuide(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	json.NewEncoder(w).Encode(apiGuide{
-		Date:     date,
-		Start:    day.Format("2006-01-02"),
-		End:      dayEnd.Format("2006-01-02"),
-		Channels: channels,
+	json.NewEncoder(w).Encode(map[string]any{
+		"date":          date,
+		"start":         day.Format("2006-01-02"),
+		"end":           dayEnd.Format("2006-01-02"),
+		"totalChannels": totalChannels,
+		"page":          page,
+		"pageSize":      pageSize,
+		"channels":      channels,
 	})
 }
 
@@ -1054,6 +2111,109 @@ func (s *Server) configuredChannels() []config.ChannelMapping {
 		}
 	}
 	return channels
+}
+
+func (s *Server) StartCodecScan(ctx context.Context) {
+	if s.scanner != nil {
+		s.scanner.Start(ctx, s.configuredChannels())
+	}
+	go s.prewarmIcons(ctx)
+}
+
+func iconCacheDir() string {
+	return filepath.Join(os.TempDir(), "multicast-relay", "icon-cache")
+}
+
+func ensureLuCIIconSymlink() {
+	if info, err := os.Stat("/www/luci-static"); err != nil || !info.IsDir() {
+		return
+	}
+	dir := iconCacheDir()
+	_ = os.MkdirAll(dir, 0755)
+	link := "/www/luci-static/multicast-relay-icons"
+	if target, err := os.Readlink(link); err == nil && target == dir {
+		return
+	}
+	_ = os.Remove(link)
+	_ = os.Symlink(dir, link)
+}
+
+func (s *Server) prewarmIcons(ctx context.Context) {
+	ensureLuCIIconSymlink()
+	channels := s.configuredChannels()
+	if len(channels) == 0 {
+		return
+	}
+	type iconJob struct {
+		key string
+		url string
+	}
+	seen := make(map[string]bool)
+	var jobs []iconJob
+	for _, ch := range channels {
+		if ch.Logo == "" || !proxyableLogoURL(ch.Logo) {
+			continue
+		}
+		key := strings.TrimPrefix(proxiedLogoPath(ch.Logo), "/icon/")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		jobs = append(jobs, iconJob{key: key, url: ch.Logo})
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	cacheDir := iconCacheDir()
+	_ = os.MkdirAll(cacheDir, 0755)
+
+	work := make(chan iconJob, len(jobs))
+	for _, j := range jobs {
+		work <- j
+	}
+	close(work)
+
+	var wg sync.WaitGroup
+	workers := 8
+	if len(jobs) < workers {
+		workers = len(jobs)
+	}
+	client := &http.Client{Timeout: iconFetchTimeout}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range work {
+				if ctx.Err() != nil {
+					return
+				}
+				cachePath := filepath.Join(cacheDir, j.key+".jpg")
+				if info, err := os.Stat(cachePath); err == nil && info.Size() > 0 && time.Since(info.ModTime()) < iconCacheMaxAge {
+					continue
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, j.url, nil)
+				if err != nil {
+					continue
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					continue
+				}
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					data, err := io.ReadAll(io.LimitReader(resp.Body, iconMaxBytes+1))
+					if err == nil && len(data) > 0 && len(data) <= iconMaxBytes {
+						tmp := cachePath + ".tmp"
+						if os.WriteFile(tmp, data, 0644) == nil {
+							_ = os.Rename(tmp, cachePath)
+						}
+					}
+				}
+				resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	log.Printf("icon prewarm complete: %d unique channel icons checked", len(jobs))
 }
 
 func proxiedLogoPath(raw string) string {
@@ -1117,7 +2277,7 @@ func (s *Server) handleIconProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cachePath := filepath.Join(os.TempDir(), "multicast-relay", "icon-cache", key)
+	cachePath := filepath.Join(iconCacheDir(), key+".jpg")
 	if info, err := os.Stat(cachePath); err == nil && time.Since(info.ModTime()) < iconCacheMaxAge {
 		serveCachedIcon(w, r, cachePath)
 		return
@@ -1202,13 +2362,22 @@ func (s *Server) apiChannels() []apiChannel {
 	channels := s.configuredChannels()
 	result := make([]apiChannel, 0, len(channels))
 	for _, ch := range channels {
-		result = append(result, apiChannel{
+		apiCh := apiChannel{
 			Category: ch.Category,
 			ID:       ch.ID,
 			Logo:     proxiedLogoURL(ch.Logo),
 			Name:     ch.Name,
 			URL:      ch.URL,
-		})
+		}
+		if s.scanner != nil {
+			if scan, ok := s.scanner.Lookup(ch.URL); ok {
+				apiCh.Codec = scan.Codec
+				apiCh.ScanStatus = scan.Status
+				apiCh.ScanError = scan.Error
+				apiCh.RecommendedProfile = s.recommendedProfile(scan)
+			}
+		}
+		result = append(result, apiCh)
 	}
 	sort.SliceStable(result, func(i, j int) bool {
 		if result[i].Category != result[j].Category {
@@ -1220,6 +2389,28 @@ func (s *Server) apiChannels() []apiChannel {
 		return result[i].ID < result[j].ID
 	})
 	return result
+}
+
+func (s *Server) recommendedProfile(scan codecscan.Result) string {
+	if scan.Status != codecscan.StatusOK || scan.Codec == nil {
+		return s.firstAvailableProfile("hls-h264-1080p-mpegts")
+	}
+	if scan.Codec.VideoCodec == "hevc" {
+		return s.firstAvailableProfile("hls-hevc-4k-fmp4", "hls-remux-fmp4", "hls-h264-1080p-mpegts")
+	}
+	if scan.Codec.VideoCodec == "h264" && scan.Codec.AudioCodec == "aac" {
+		return s.firstAvailableProfile("hls-h264-1080p-mpegts")
+	}
+	return s.firstAvailableProfile("hls-h264-1080p-mpegts")
+}
+
+func (s *Server) firstAvailableProfile(names ...string) string {
+	for _, name := range names {
+		if _, ok := s.profileForName(name); ok {
+			return name
+		}
+	}
+	return ""
 }
 
 // handleAPIClients returns raw HTTP streaming clients as JSON.
@@ -1318,6 +2509,9 @@ func (s *Server) handleAPISniffCandidates(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := r.URL.Query().Get("id")
+	maxBody := atoiDefault(r.URL.Query().Get("maxBody"), 0)
+	summary := r.URL.Query().Get("summary") == "1"
+	limit := atoiDefault(r.URL.Query().Get("limit"), 0)
 	w.Header().Set("Content-Type", "application/json")
 	if id != "" {
 		if !safeSniffID(id) {
@@ -1329,10 +2523,41 @@ func (s *Server) handleAPISniffCandidates(w http.ResponseWriter, r *http.Request
 			http.Error(w, "candidate not found", http.StatusNotFound)
 			return
 		}
+		if maxBody > 0 {
+			record.Request.BodySample = truncateUTF8(record.Request.BodySample, maxBody)
+			record.Response.BodySample = truncateUTF8(record.Response.BodySample, maxBody)
+		}
 		json.NewEncoder(w).Encode(record)
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]interface{}{"candidates": s.sniffer.Candidates()})
+	candidates := s.sniffer.Candidates()
+	if limit > 0 && len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	if summary || maxBody > 0 {
+		trimmed := make([]sniff.HTTPRecord, len(candidates))
+		for i, c := range candidates {
+			if summary {
+				c.Request.Headers = nil
+				c.Request.BodySample = ""
+				c.Response.Headers = nil
+				c.Response.BodySample = ""
+			} else if maxBody > 0 {
+				c.Request.BodySample = truncateUTF8(c.Request.BodySample, maxBody)
+				c.Response.BodySample = truncateUTF8(c.Response.BodySample, maxBody)
+			}
+			trimmed[i] = c
+		}
+		candidates = trimmed
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{"candidates": candidates})
+}
+
+func truncateUTF8(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[:max] + "\n... (truncated)"
 }
 
 func (s *Server) handleAPISniffConfirm(w http.ResponseWriter, r *http.Request) {
@@ -1411,7 +2636,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		totalClients += st.SubscriberCount
 	}
 
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	stats := map[string]interface{}{
 		"serviceRunning":      true,
 		"activeStreams":       len(streams),
 		"totalBytes":          totalBytes,
@@ -1425,7 +2650,17 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 		"listenAddr":          s.cfg.HTTPListen,
 		"rawFlushSize":        s.cfg.RawFlushSize,
 		"rawFlushIntervalMS":  s.cfg.RawFlushIntervalMS,
-	})
+		"activeProvider":      s.cfg.ActiveProvider,
+		"strmEnabled":         s.cfg.STRMEnabled,
+		"strmDir":             s.cfg.STRMDir,
+	}
+	if s.igmp != nil {
+		stats["igmpProxy"] = s.igmp.Status()
+	}
+	if s.transcoder != nil {
+		stats["transcoder"] = s.transcoder.Capabilities()
+	}
+	json.NewEncoder(w).Encode(stats)
 }
 
 // withLogging logs each HTTP request.

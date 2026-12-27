@@ -1,23 +1,23 @@
 #!/bin/sh
 
-# Apply default UCI configuration on first boot
-[ -f /etc/config/multicast-relay ] || {
-    touch /etc/config/multicast-relay
-    uci set multicast-relay.main=enabled
-    uci set multicast-relay.main.http_listen='0.0.0.0:8088'
-    uci set multicast-relay.main.socket_buffer_size='4194304'
-    uci commit multicast-relay
-}
+# Ensure runtime directories exist on first boot / package install
+mkdir -p /etc/multicast-relay/providers/default /etc/multicast-relay/sniff /etc/multicast-relay/strm /tmp/multicast-relay/icon-cache
 
-# Add firewall rule to allow multicast traffic
-uci -q get firewall.multicast_relay_udp || {
-    uci set firewall.multicast_relay_udp=rule
-    uci set firewall.multicast_relay_udp.name='Allow-Multicast-Relay'
-    uci set firewall.multicast_relay_udp.src='lan'
-    uci set firewall.multicast_relay_udp.proto='udp'
-    uci set firewall.multicast_relay_udp.dest_port='8088'
-    uci set firewall.multicast_relay_udp.target='ACCEPT'
-    uci commit firewall
-}
+# Allow LAN HTTP access to the relay port if firewall config is present
+if [ -f /etc/config/firewall ]; then
+    uci -q get firewall.multicast_relay_http >/dev/null || {
+        uci set firewall.multicast_relay_http=rule
+        uci set firewall.multicast_relay_http.name='Allow-Multicast-Relay-HTTP'
+        uci set firewall.multicast_relay_http.src='lan'
+        uci set firewall.multicast_relay_http.proto='tcp'
+        uci set firewall.multicast_relay_http.dest_port='8088'
+        uci set firewall.multicast_relay_http.target='ACCEPT'
+        uci commit firewall
+    }
+fi
+
+# Refresh LuCI caches & rpcd so menu/ACL appear immediately
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd restart >/dev/null 2>&1 || true
 
 exit 0

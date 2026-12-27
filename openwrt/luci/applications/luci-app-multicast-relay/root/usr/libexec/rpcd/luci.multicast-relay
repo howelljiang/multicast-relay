@@ -24,7 +24,7 @@ backend_url() {
 }
 
 call_get() {
-	curl -fsS --connect-timeout 2 --max-time 10 "$(backend_url "$1")"
+	curl -fsS --connect-timeout 2 --max-time 15 "$(backend_url "$1")"
 }
 
 call_get_array() {
@@ -35,23 +35,24 @@ call_get_array() {
 }
 
 call_post() {
-	curl -fsS --connect-timeout 2 --max-time 10 -X POST "$(backend_url "$1")"
+	curl -fsS --connect-timeout 2 --max-time 30 -X POST "$(backend_url "$1")"
 }
 
 call_post_json() {
-	curl -fsS --connect-timeout 2 --max-time 10 -H 'Content-Type: application/json' -X POST --data-binary @- "$(backend_url "$1")"
+	curl -fsS --connect-timeout 2 --max-time 60 -H 'Content-Type: application/json' -X POST --data-binary @- "$(backend_url "$1")"
 }
 
 read_id() {
 	jsonfilter -q -e '@.id'
 }
 
-read_date() {
-	jsonfilter -q -e '@.date'
-}
-
-read_name() {
-	jsonfilter -q -e '@.providerName'
+read_guide_params() {
+	local input
+	input="$(cat)"
+	GUIDE_DATE="$(printf '%s' "$input" | jsonfilter -q -e '@.date')"
+	GUIDE_CHANNEL="$(printf '%s' "$input" | jsonfilter -q -e '@.channel')"
+	GUIDE_PAGE="$(printf '%s' "$input" | jsonfilter -q -e '@.page')"
+	GUIDE_PAGE_SIZE="$(printf '%s' "$input" | jsonfilter -q -e '@.pageSize')"
 }
 
 safe_arg() {
@@ -78,16 +79,27 @@ case "$1" in
   "streams": {},
   "clients": {},
   "channels": {},
-  "guide": { "date": "String" },
+  "guide": { "date": "String", "channel": "String", "page": "Integer", "pageSize": "Integer" },
+  "igmp_status": {},
+  "igmp_start": {},
+  "igmp_stop": {},
+  "ffmpeg_capabilities": {},
+  "jellyfin_info": {},
+  "strm_sync": {},
+  "providers_reload": {},
   "sniff_status": {},
   "sniff_start": {},
   "sniff_stop": {},
+  "sniff_credentials": {},
+  "sniff_import": { "path": "String" },
   "sniff_candidates": {},
   "sniff_candidate": { "id": "String" },
   "sniff_confirm": { "id": "String", "providerName": "String", "type": "String", "fieldMapping": "Table", "trustedPrivate": "Table", "includePrivate": "Boolean" },
   "sniff_templates": {},
   "sniff_generate": { "providerName": "String", "preview": "Boolean" },
   "refresh_status": {},
+  "ffmpeg_jobs": {},
+  "ffmpeg_profiles": {},
   "refresh": {},
   "kick_client": { "id": "String" }
 }
@@ -108,15 +120,55 @@ JSON
 				call_get_array channels '/api/channels' || json_error 'failed to load channels'
 				;;
 			guide)
-				date="$(read_date)"
-				case "$date" in
-					'') call_get '/api/guide' || json_error 'failed to load guide' ;;
-					[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) call_get "/api/guide?date=$date" || json_error 'failed to load guide' ;;
+				read_guide_params
+				qs="compact=1"
+				case "$GUIDE_DATE" in
+					'') ;;
+					[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) qs="${qs}&date=${GUIDE_DATE}" ;;
 					*) json_error 'invalid date'; exit 1 ;;
 				esac
+				if [ -n "$GUIDE_CHANNEL" ]; then
+					if ! safe_arg "$GUIDE_CHANNEL"; then json_error 'invalid channel'; exit 1; fi
+					qs="${qs}&channel=${GUIDE_CHANNEL}"
+				else
+					page="${GUIDE_PAGE:-1}"
+					psize="${GUIDE_PAGE_SIZE:-20}"
+					case "$page" in ''|*[!0-9]*) page=1 ;; esac
+					case "$psize" in ''|*[!0-9]*) psize=20 ;; esac
+					[ "$psize" -gt 40 ] && psize=40
+					qs="${qs}&page=${page}&pageSize=${psize}"
+				fi
+				call_get "/api/guide?${qs}" || json_error 'failed to load guide'
+				;;
+			igmp_status)
+				call_get '/api/igmp/status' || json_error 'failed to load igmp status'
+				;;
+			igmp_start)
+				call_post '/api/igmp/start' >/dev/null && printf '{}\n' || json_error 'failed to start igmp proxy'
+				;;
+			igmp_stop)
+				call_post '/api/igmp/stop' >/dev/null && printf '{}\n' || json_error 'failed to stop igmp proxy'
+				;;
+			ffmpeg_capabilities)
+				call_get '/api/ffmpeg/capabilities' || json_error 'failed to load ffmpeg capabilities'
+				;;
+			jellyfin_info)
+				call_get '/api/jellyfin/info' || json_error 'failed to load jellyfin info'
+				;;
+			strm_sync)
+				call_post '/api/strm/sync' || json_error 'failed to sync strm library'
+				;;
+			providers_reload)
+				call_post '/api/providers/reload' || json_error 'failed to reload providers'
 				;;
 			refresh_status)
 				call_get '/api/refresh/status' || json_error 'failed to load refresh status'
+				;;
+			ffmpeg_jobs)
+				call_get_array jobs '/api/ffmpeg/jobs' || json_error 'failed to load ffmpeg jobs'
+				;;
+			ffmpeg_profiles)
+				call_get_array profiles '/api/ffmpeg/profiles' || json_error 'failed to load ffmpeg profiles'
 				;;
 			sniff_status)
 				call_get '/api/sniff/status' || json_error 'failed to load sniff status'
@@ -127,13 +179,19 @@ JSON
 			sniff_stop)
 				call_post '/api/sniff/stop' >/dev/null && printf '{}\n' || json_error 'failed to stop sniff'
 				;;
+			sniff_credentials)
+				call_get '/api/sniff/credentials' || json_error 'failed to load sniff credentials'
+				;;
+			sniff_import)
+				call_post_json '/api/sniff/import' || json_error 'failed to import capture'
+				;;
 			sniff_candidates)
-				call_get '/api/sniff/candidates' || json_error 'failed to load sniff candidates'
+				call_get '/api/sniff/candidates?summary=1&limit=100' || json_error 'failed to load sniff candidates'
 				;;
 			sniff_candidate)
 				id="$(read_id)"
 				if ! safe_arg "$id"; then json_error 'invalid id'; exit 1; fi
-				call_get "/api/sniff/candidates?id=$id" || json_error 'failed to load sniff candidate'
+				call_get "/api/sniff/candidates?id=$id&maxBody=32768" || json_error 'failed to load sniff candidate'
 				;;
 			sniff_confirm)
 				call_post_json '/api/sniff/confirm' >/dev/null && printf '{}\n' || json_error 'failed to confirm sniff candidate'

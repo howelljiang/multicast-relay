@@ -1,0 +1,42 @@
+{
+  "operator": {
+    "areaCode": "430104000000",
+    "operator": "1",
+    "platform": "IPTV+",
+    "cp": "ZTE",
+    "perRecommend": "011",
+    "abt": "224|A;219|A;215|D;100|A",
+    "isIptvPlugin": "false",
+    "sOperatorId": "0",
+    "agemod": "0"
+  },
+  "user": {
+    "userId": "",
+    "userToken": "",
+    "usergroup": "",
+    "userMac": "",
+    "uhdUser": "0",
+    "ctvUser": "1"
+  },
+  "stb": {
+    "stbId": "",
+    "did": "",
+    "userMac": "",
+    "mod": "SY910",
+    "mf": "SHUYING",
+    "romVer": "VSY910CT431003",
+    "appVersion": "YYS.7.2.401.266.6.HNDXIPTV.0.0_Release",
+    "version": "YYS.7.2.401.266.6.HNDXIPTV.0.0_Release_ZTE_4K_YDS",
+    "support": "011000011111",
+    "verMod": "0",
+    "userAgent": "Dalvik/2.1.0 (Linux; U; Android 9; SY910 Build/PI)"
+  },
+  "auth": {},
+  "endpoints": {
+    "epgBaseUrl": "http://10.255.9.200",
+    "liveBaseUrl": "http://10.255.9.240",
+    "aaaBaseUrl": "http://10.255.9.221",
+    "authBaseUrl": "http://10.255.9.243"
+  },
+  "runtime": {}
+}

@@ -4,10 +4,13 @@ import "multicast-relay/internal/demux"
 
 // CodecInfo describes the codec configuration of a stream.
 type CodecInfo struct {
-	VideoCodec string
-	AudioCodec string
-	HasVideo   bool
-	HasAudio   bool
+	VideoCodec string `json:"videoCodec,omitempty"`
+	AudioCodec string `json:"audioCodec,omitempty"`
+	HasVideo   bool   `json:"hasVideo"`
+	HasAudio   bool   `json:"hasAudio"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
+	Interlaced bool   `json:"interlaced,omitempty"`
 }
 
 // DetectFromPMT extracts codec information from PMT info.
@@ -20,6 +23,9 @@ func DetectFromPMT(pmt *demux.PMTInfo) *CodecInfo {
 		AudioCodec: pmt.AudioCodec,
 		HasVideo:   pmt.HasVideo,
 		HasAudio:   pmt.HasAudio,
+		Width:      pmt.Width,
+		Height:     pmt.Height,
+		Interlaced: pmt.Interlaced,
 	}
 }
 

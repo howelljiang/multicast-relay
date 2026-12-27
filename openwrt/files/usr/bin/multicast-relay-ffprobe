@@ -1,0 +1,11 @@
+#!/bin/sh
+unset LD_PRELOAD LD_LIBRARY_PATH
+DEST="/usr/lib/multicast-relay/ffmpeg-hw"
+LD="$DEST/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+BIN="$DEST/usr/lib/jellyfin-ffmpeg/ffprobe"
+if [ -x "$LD" ] && [ -x "$BIN" ]; then
+	LIBPATH="$DEST/usr/lib/jellyfin-ffmpeg/lib:$DEST/usr/lib/x86_64-linux-gnu:$DEST/lib/x86_64-linux-gnu"
+	export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-iHD}"
+	exec "$LD" --library-path "$LIBPATH" "$BIN" "$@"
+fi
+exec /usr/bin/ffprobe "$@"

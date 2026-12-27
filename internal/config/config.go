@@ -15,11 +15,28 @@ import (
 
 // ChannelMapping represents an optional friendly name mapping for a multicast stream.
 type ChannelMapping struct {
-	ID       string
-	Name     string
-	URL      string // "udp://239.1.1.1:5000" or "rtp://239.1.1.1:5000"
-	Logo     string
-	Category string
+	ID         string
+	Number     string
+	Name       string
+	URL        string // "udp://239.1.1.1:5000" or "rtp://239.1.1.1:5000"
+	BackupURL  string
+	Logo       string
+	Category   string
+	HasCatchup bool
+}
+
+// FFmpegProfile describes one local or remote FFmpeg execution profile.
+type FFmpegProfile struct {
+	Enabled         bool
+	Name            string
+	Label           string
+	Description     string
+	WorkerURL       string
+	FFmpegInputArgs string
+	FFmpegArgs      string
+	HLSSegmentType  string
+	HLSSegmentExt   string
+	Hidden          bool
 }
 
 // Config holds the service configuration.
@@ -32,47 +49,78 @@ type Config struct {
 	SocketBufferSize     int
 	MaxClients           int
 	MaxClientsPerStream  int
-	FFmpegWorkerURL      string
-	FFmpegInputBaseURL   string
-	FFmpegFallbackDirect bool
-	RawFlushSize         int
-	RawFlushIntervalMS   int
-	RefreshEnabled       bool
-	RefreshIntervalHours int
-	ChannelsScript       string
-	EPGScript            string
-	RefreshOnStart       bool
-	SniffEnabled         bool
-	SniffInterface       string
-	SniffOutputDir       string
-	SniffSampleDir       string
-	SniffMaxBodyBytes    int
-	SniffRetentionHours  int
-	Channels             []ChannelMapping
+	FFmpegWorkerURL         string
+	FFmpegInputBaseURL      string
+	FFmpegFallbackDirect    bool
+	FFmpegPath              string
+	FFprobePath             string
+	HWAccelDevice           string
+	MaxTranscodeJobs        int
+	RawFlushSize            int
+	RawFlushIntervalMS      int
+	RefreshEnabled          bool
+	RefreshIntervalHours    int
+	ChannelsScript          string
+	EPGScript               string
+	ProviderDir             string
+	ActiveProvider          string
+	RefreshOnStart          bool
+	IGMPProxyEnabled        bool
+	IGMPUpstreamInterface   string
+	IGMPDownstreamInterface string
+	IGMPQuickLeave          bool
+	SniffEnabled            bool
+	SniffInterface          string
+	SniffAutoExtract        bool
+	SniffOutputDir          string
+	SniffSampleDir          string
+	SniffMaxBodyBytes       int
+	SniffRetentionHours     int
+	STRMEnabled             bool
+	STRMDir                 string
+	STRMBaseURL             string
+	STRMRetentionDays       int
+	FFmpegProfiles          []FFmpegProfile
+	Channels                []ChannelMapping
 }
 
 // DefaultConfig returns sensible defaults.
 func DefaultConfig() *Config {
 	return &Config{
-		Enabled:              true,
-		HTTPListen:           "0.0.0.0:8088",
-		EPGDir:               "/etc/multicast-relay",
-		SocketBufferSize:     4 * 1024 * 1024, // 4MB
-		MaxClients:           32,
-		MaxClientsPerStream:  8,
-		FFmpegWorkerURL:      "",
-		FFmpegInputBaseURL:   "",
-		FFmpegFallbackDirect: true,
-		RawFlushSize:         128 * 1024,
-		RawFlushIntervalMS:   100,
-		RefreshEnabled:       true,
-		RefreshIntervalHours: 24,
-		ChannelsScript:       "/usr/share/multicast-relay/getChannelsList.sh",
-		EPGScript:            "/usr/share/multicast-relay/getPlaybillsByChannelId.sh",
-		SniffOutputDir:       "/etc/multicast-relay/sniff",
-		SniffSampleDir:       "/tmp/multicast-relay/sniff/samples",
-		SniffMaxBodyBytes:    1024 * 1024,
-		SniffRetentionHours:  24,
+		Enabled:                 true,
+		HTTPListen:              "0.0.0.0:8088",
+		EPGDir:                  "/etc/multicast-relay",
+		SocketBufferSize:        4 * 1024 * 1024, // 4MB
+		MaxClients:              32,
+		MaxClientsPerStream:     8,
+		FFmpegWorkerURL:         "",
+		FFmpegInputBaseURL:      "",
+		FFmpegFallbackDirect:    true,
+		FFmpegPath:              "",
+		FFprobePath:             "",
+		HWAccelDevice:           "/dev/dri/renderD128",
+		MaxTranscodeJobs:        4,
+		RawFlushSize:            128 * 1024,
+		RawFlushIntervalMS:      100,
+		RefreshEnabled:          true,
+		RefreshIntervalHours:    24,
+		ChannelsScript:          "",
+		EPGScript:               "",
+		ProviderDir:             "/etc/multicast-relay/providers",
+		ActiveProvider:          "default",
+		IGMPProxyEnabled:        false,
+		IGMPUpstreamInterface:   "",
+		IGMPDownstreamInterface: "",
+		IGMPQuickLeave:          false,
+		SniffAutoExtract:        true,
+		SniffOutputDir:          "/etc/multicast-relay/sniff",
+		SniffSampleDir:          "/tmp/multicast-relay/sniff/samples",
+		SniffMaxBodyBytes:       1024 * 1024,
+		SniffRetentionHours:     24,
+		STRMEnabled:             false,
+		STRMDir:                 "/etc/multicast-relay/strm",
+		STRMBaseURL:             "",
+		STRMRetentionDays:       7,
 	}
 }
 
@@ -132,12 +180,6 @@ func (c *Config) Validate() error {
 		if c.EPGDir == "" {
 			return fmt.Errorf("epg_dir cannot be empty when refresh is enabled")
 		}
-		if c.ChannelsScript == "" {
-			return fmt.Errorf("channels_script cannot be empty when refresh is enabled")
-		}
-		if c.EPGScript == "" {
-			return fmt.Errorf("epg_script cannot be empty when refresh is enabled")
-		}
 	}
 	if c.SniffEnabled {
 		if c.SniffInterface == "" {
@@ -159,6 +201,9 @@ func (c *Config) Validate() error {
 	if c.SniffRetentionHours <= 0 {
 		return fmt.Errorf("sniff_retention_hours must be positive")
 	}
+	if err := validateFFmpegProfiles(c.FFmpegProfiles); err != nil {
+		return err
+	}
 
 	for i, ch := range c.Channels {
 		if ch.Name == "" {
@@ -176,6 +221,73 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func validateFFmpegProfiles(profiles []FFmpegProfile) error {
+	seen := make(map[string]bool)
+	for i, profile := range profiles {
+		if !profile.Enabled {
+			continue
+		}
+		if profile.Name == "" {
+			return fmt.Errorf("ffmpeg_profile[%d]: name is required", i)
+		}
+		if !SafeProfileName(profile.Name) {
+			return fmt.Errorf("ffmpeg_profile[%d] %q: name must contain only letters, digits, dots, underscores, and dashes", i, profile.Name)
+		}
+		if seen[profile.Name] {
+			return fmt.Errorf("duplicate ffmpeg profile %q", profile.Name)
+		}
+		seen[profile.Name] = true
+		if profile.WorkerURL != "" {
+			workerURL, err := url.Parse(profile.WorkerURL)
+			if err != nil || workerURL.Scheme == "" || workerURL.Host == "" {
+				return fmt.Errorf("ffmpeg_profile[%d] %q: invalid worker_url %q", i, profile.Name, profile.WorkerURL)
+			}
+			if workerURL.Scheme != "http" && workerURL.Scheme != "https" {
+				return fmt.Errorf("ffmpeg_profile[%d] %q: worker_url must use http or https", i, profile.Name)
+			}
+		}
+		if profile.HLSSegmentType != "" && profile.HLSSegmentType != "mpegts" && profile.HLSSegmentType != "fmp4" {
+			return fmt.Errorf("ffmpeg_profile[%d] %q: hls_segment_type must be mpegts or fmp4", i, profile.Name)
+		}
+		if profile.HLSSegmentExt != "" && !strings.HasPrefix(profile.HLSSegmentExt, ".") {
+			return fmt.Errorf("ffmpeg_profile[%d] %q: hls_segment_ext must start with .", i, profile.Name)
+		}
+	}
+	return nil
+}
+
+func (c *Config) EnabledFFmpegProfiles() []FFmpegProfile {
+	profiles := make([]FFmpegProfile, 0, len(c.FFmpegProfiles))
+	for _, profile := range c.FFmpegProfiles {
+		if profile.Enabled {
+			profiles = append(profiles, profile)
+		}
+	}
+	return profiles
+}
+
+func (c *Config) FFmpegProfileByName(name string) (FFmpegProfile, bool) {
+	for _, profile := range c.FFmpegProfiles {
+		if profile.Enabled && profile.Name == name {
+			return profile, true
+		}
+	}
+	return FFmpegProfile{}, false
+}
+
+func SafeProfileName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 type playlistJSON struct {
 	CategoryList []struct {
 		CategoryID   string `json:"categoryId"`
@@ -183,16 +295,19 @@ type playlistJSON struct {
 		OriginalID   string `json:"originalId"`
 	} `json:"categoryList"`
 	ChannelList []struct {
-		ChannelID    string `json:"channelId"`
-		ChannelName  string `json:"channelName"`
-		PlayURL      string `json:"playUrl"`
-		PlayURLBak   string `json:"playUrlBak"`
-		LogoImg      string `json:"logoImg"`
-		Callsign     string `json:"callsign"`
-		CategoryID   string `json:"categoryId"`
-		CategoryName string `json:"categoryName"`
-		ClassName    string `json:"className"`
-		GroupName    string `json:"groupName"`
+		ChannelID     string `json:"channelId"`
+		ChannelNumber string `json:"channelNumber"`
+		ChannelName   string `json:"channelName"`
+		PlayURL       string `json:"playUrl"`
+		PlayURLBak    string `json:"playUrlBak"`
+		BackupPlayURL string `json:"backupPlayUrl"`
+		IsHaveRecord  string `json:"isHaveRecord"`
+		LogoImg       string `json:"logoImg"`
+		Callsign      string `json:"callsign"`
+		CategoryID    string `json:"categoryId"`
+		CategoryName  string `json:"categoryName"`
+		ClassName     string `json:"className"`
+		GroupName     string `json:"groupName"`
 	} `json:"channelList"`
 }
 
@@ -245,11 +360,14 @@ func LoadPlaylistJSON(path string) ([]ChannelMapping, error) {
 			category = mapCategoryIDs(item.CategoryID, categoryNames)
 		}
 		channels = append(channels, ChannelMapping{
-			ID:       strings.TrimSpace(item.ChannelID),
-			Name:     name,
-			URL:      url,
-			Logo:     firstNonEmpty(item.LogoImg, item.Callsign),
-			Category: category,
+			ID:         strings.TrimSpace(item.ChannelID),
+			Number:     strings.TrimSpace(item.ChannelNumber),
+			Name:       name,
+			URL:        url,
+			BackupURL:  strings.TrimSpace(item.BackupPlayURL),
+			Logo:       firstNonEmpty(item.LogoImg, item.Callsign),
+			Category:   category,
+			HasCatchup: strings.TrimSpace(item.IsHaveRecord) == "1",
 		})
 	}
 	return channels, nil
@@ -269,7 +387,31 @@ func mapCategoryIDs(value string, names map[string]string) string {
 		seen[name] = true
 		result = append(result, name)
 	}
+	nonAll := make([]string, 0, len(result))
+	for _, name := range result {
+		if name != "全部" {
+			nonAll = append(nonAll, name)
+		}
+	}
+	if len(nonAll) > 0 {
+		return strings.Join(nonAll, " / ")
+	}
 	return strings.Join(result, " / ")
+}
+
+// PrimaryCategory returns a single clean group title suitable for M3U group-title.
+func PrimaryCategory(category string) string {
+	category = strings.TrimSpace(category)
+	if category == "" {
+		return "IPTV"
+	}
+	for _, part := range strings.Split(category, " / ") {
+		part = strings.TrimSpace(part)
+		if part != "" && part != "全部" {
+			return part
+		}
+	}
+	return category
 }
 
 func firstNonEmpty(values ...string) string {
@@ -343,13 +485,16 @@ type epgJSON struct {
 }
 
 type epgProgram struct {
-	ChannelID string `json:"channelId"`
-	Name      string `json:"name"`
-	Explain   string `json:"explain"`
-	BeginTime string `json:"beginTime"`
-	EndTime   string `json:"endTime"`
-	FullTime  string `json:"fullTime"`
-	Duration  string `json:"duration"`
+	ID              string `json:"id"`
+	ChannelID       string `json:"channelId"`
+	Name            string `json:"name"`
+	Explain         string `json:"explain"`
+	BeginTime       string `json:"beginTime"`
+	EndTime         string `json:"endTime"`
+	FullTime        string `json:"fullTime"`
+	Duration        string `json:"duration"`
+	CanReplay       string `json:"canReplay"`
+	CopyrightStatus string `json:"copyrightStatus"`
 }
 
 type xmltv struct {
@@ -383,7 +528,14 @@ type xmltvIcon struct {
 }
 
 // BuildXMLTV generates XMLTV data by combining playlist_json channels and *_epg.json files.
+// iconResolver optionally rewrites channel logo URLs (e.g. to router proxy URLs for Jellyfin).
+// If includeAllHistory is false, programmes that ended more than 24 hours ago are omitted to keep
+// Jellyfin guide refreshes fast and compact.
 func BuildXMLTV(playlistPath, epgDir string) ([]byte, error) {
+	return BuildXMLTVWithOptions(playlistPath, epgDir, nil, false)
+}
+
+func BuildXMLTVWithOptions(playlistPath, epgDir string, iconResolver func(string) string, includeAllHistory bool) ([]byte, error) {
 	channels, err := LoadPlaylistJSON(playlistPath)
 	if err != nil {
 		return nil, err
@@ -399,16 +551,27 @@ func BuildXMLTV(playlistPath, epgDir string) ([]byte, error) {
 			continue
 		}
 		channelByID[ch.ID] = ch
+		displayNames := []xmltvText{{Value: sanitizeXMLText(ch.Name)}}
+		if ch.Number != "" {
+			displayNames = append(displayNames, xmltvText{Value: sanitizeXMLText(ch.Number)})
+		}
 		xch := xmltvChannel{
 			ID:          ch.ID,
-			DisplayName: []xmltvText{{Value: ch.Name}},
+			DisplayName: displayNames,
 		}
 		if ch.Logo != "" {
-			xch.Icon = &xmltvIcon{Src: ch.Logo}
+			logo := ch.Logo
+			if iconResolver != nil {
+				logo = iconResolver(logo)
+			}
+			if logo != "" {
+				xch.Icon = &xmltvIcon{Src: logo}
+			}
 		}
 		out.Channels = append(out.Channels, xch)
 	}
 
+	cutoff := time.Now().Add(-24 * time.Hour)
 	files, err := filepath.Glob(filepath.Join(epgDir, "*_epg.json"))
 	if err != nil {
 		return nil, fmt.Errorf("list epg files: %w", err)
@@ -418,7 +581,7 @@ func BuildXMLTV(playlistPath, epgDir string) ([]byte, error) {
 		if _, ok := channelByID[channelID]; !ok {
 			continue
 		}
-		programmes, err := loadEPGProgrammes(path, channelID)
+		programmes, err := loadEPGProgrammes(path, channelID, cutoff, includeAllHistory)
 		if err != nil {
 			continue
 		}
@@ -432,10 +595,44 @@ func BuildXMLTV(playlistPath, epgDir string) ([]byte, error) {
 	return append([]byte(xml.Header), data...), nil
 }
 
+func sanitizeXMLText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == 0x09 || r == 0x0A || r == 0x0D || (r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF) {
+			return r
+		}
+		return -1
+	}, s)
+}
+
 type GuideProgram struct {
-	Title string `json:"title"`
-	Start string `json:"start"`
-	Stop  string `json:"stop"`
+	ID           string `json:"id,omitempty"`
+	Title        string `json:"title"`
+	Desc         string `json:"desc,omitempty"`
+	Start        string `json:"start"`
+	Stop         string `json:"stop"`
+	StartCompact string `json:"startCompact,omitempty"`
+	StopCompact  string `json:"stopCompact,omitempty"`
+	StartUnix    int64  `json:"startUnix,omitempty"`
+	StopUnix     int64  `json:"stopUnix,omitempty"`
+	CanReplay    bool   `json:"canReplay,omitempty"`
+}
+
+func LoadGuideProgramsCompact(path, channelID string, dayStart, dayEnd time.Time) ([]GuideProgram, error) {
+	progs, err := LoadGuidePrograms(path, channelID, dayStart, dayEnd)
+	if err != nil {
+		return nil, err
+	}
+	for i := range progs {
+		progs[i].ID = ""
+		progs[i].Desc = ""
+		progs[i].StartUnix = 0
+		progs[i].StopUnix = 0
+		if !progs[i].CanReplay {
+			progs[i].StartCompact = ""
+			progs[i].StopCompact = ""
+		}
+	}
+	return progs, nil
 }
 
 func LoadGuidePrograms(path, channelID string, dayStart, dayEnd time.Time) ([]GuideProgram, error) {
@@ -447,6 +644,7 @@ func LoadGuidePrograms(path, channelID string, dayStart, dayEnd time.Time) ([]Gu
 	if err := json.Unmarshal(data, &epg); err != nil {
 		return nil, err
 	}
+	now := time.Now()
 	programs := make([]GuideProgram, 0)
 	for _, day := range epg.Datas {
 		for _, item := range day.ScheduleList {
@@ -461,17 +659,35 @@ func LoadGuidePrograms(path, channelID string, dayStart, dayEnd time.Time) ([]Gu
 			if !ok || !stop.After(dayStart) || !start.Before(dayEnd) {
 				continue
 			}
+			canReplay := strings.TrimSpace(item.CanReplay) == "1" && strings.TrimSpace(item.CopyrightStatus) != "0" && stop.Before(now)
 			programs = append(programs, GuideProgram{
-				Title: title,
-				Start: start.Format("15:04"),
-				Stop:  stop.Format("15:04"),
+				ID:           strings.TrimSpace(item.ID),
+				Title:        title,
+				Desc:         strings.TrimSpace(item.Explain),
+				Start:        start.Format("15:04"),
+				Stop:         stop.Format("15:04"),
+				StartCompact: start.Format("20060102150405"),
+				StopCompact:  stop.Format("20060102150405"),
+				StartUnix:    start.Unix(),
+				StopUnix:     stop.Unix(),
+				CanReplay:    canReplay,
 			})
 		}
 	}
 	return programs, nil
 }
 
-func loadEPGProgrammes(path, channelID string) ([]xmltvProgramme, error) {
+// LoadReplayablePrograms returns all replayable past programs for a channel within the last N days.
+func LoadReplayablePrograms(path, channelID string, retentionDays int) ([]GuideProgram, error) {
+	if retentionDays <= 0 {
+		retentionDays = 7
+	}
+	now := time.Now()
+	cutoff := now.AddDate(0, 0, -retentionDays)
+	return LoadGuidePrograms(path, channelID, cutoff, now)
+}
+
+func loadEPGProgrammes(path, channelID string, cutoff time.Time, includeAllHistory bool) ([]xmltvProgramme, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -486,18 +702,22 @@ func loadEPGProgrammes(path, channelID string) ([]xmltvProgramme, error) {
 			if item.ChannelID != "" && item.ChannelID != channelID {
 				continue
 			}
-			start, stop, ok := programmeTimes(item)
-			if !ok || strings.TrimSpace(item.Name) == "" {
+			startTime, stopTime, _, ok := programmeTimeRange(item)
+			title := sanitizeXMLText(strings.TrimSpace(item.Name))
+			if !ok || title == "" {
+				continue
+			}
+			if !includeAllHistory && stopTime.Before(cutoff) {
 				continue
 			}
 			programme := xmltvProgramme{
-				Start:   start,
-				Stop:    stop,
+				Start:   xmltvTime(startTime),
+				Stop:    xmltvTime(stopTime),
 				Channel: channelID,
-				Title:   []xmltvText{{Lang: "zh", Value: strings.TrimSpace(item.Name)}},
+				Title:   []xmltvText{{Lang: "zh", Value: title}},
 			}
-			if strings.TrimSpace(item.Explain) != "" {
-				programme.Desc = &xmltvText{Lang: "zh", Value: strings.TrimSpace(item.Explain)}
+			if desc := sanitizeXMLText(strings.TrimSpace(item.Explain)); desc != "" {
+				programme.Desc = &xmltvText{Lang: "zh", Value: desc}
 			}
 			programmes = append(programmes, programme)
 		}

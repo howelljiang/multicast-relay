@@ -152,11 +152,26 @@ body {
   flex: 0 0 auto;
 }
 
-#channel-list li span {
+#channel-list li .channel-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+#channel-list li .channel-name,
+#channel-list li .channel-codec {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+#channel-list li .channel-codec {
+  font-size: 11px;
+  color: #8b949e;
+}
+
+#channel-list li.active .channel-codec { color: rgba(255,255,255,0.75); }
 
 #channel-list li.empty {
   cursor: default;
@@ -214,7 +229,73 @@ body {
   border-top: 1px solid var(--border);
   font-size: 12px;
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 12px;
+}
+
+#control-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+#btn-media-info {
+  padding: 4px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+#btn-media-info:hover,
+#btn-media-info.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+#media-info-panel {
+  position: absolute;
+  right: 12px;
+  top: 12px;
+  min-width: 260px;
+  max-width: min(420px, calc(100% - 24px));
+  background: rgba(13,17,23,0.92);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  color: var(--text);
+  font: 12px/1.5 monospace;
+  z-index: 2;
+  white-space: pre-wrap;
+}
+
+#media-info-panel .media-info-title {
+  color: var(--accent);
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+#media-info-panel .media-info-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+#media-info-panel .media-info-key {
+  color: #8b949e;
+}
+
+#media-info-panel .media-info-value {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+#media-info-panel[hidden] {
+  display: none;
 }
 
 #epg-panel {
@@ -321,4 +402,7 @@ body {
   #player-area { flex: 1; }
   #epg-panel { height: 168px; }
   #channel-list { max-height: 30vh; }
+  #controls { align-items: flex-start; }
+  #control-actions { flex-direction: column; align-items: flex-end; gap: 4px; }
+  #media-info-panel { left: 12px; right: 12px; min-width: 0; }
 }

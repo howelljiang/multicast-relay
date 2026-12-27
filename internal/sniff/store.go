@@ -186,28 +186,60 @@ func (s *Store) Generate(req GenerateRequest) (GenerateResult, error) {
 	if !safeName(req.ProviderName) {
 		return GenerateResult{}, fmt.Errorf("invalid provider name")
 	}
-	result := GenerateResult{ProviderName: req.ProviderName, Files: map[string]string{}}
-	channels := "#!/bin/sh\nset -eu\nPROVIDER='" + req.ProviderName + "'\necho '{\"channelList\":[]}'\n"
-	epg := "#!/bin/sh\nset -eu\nCHANNEL_ID=\"${1:-}\"\nprintf '{\"datas\":[{\"scheduleList\":[]}]}\\n'\n"
-	result.ChannelsScript = channels
-	result.EPGScript = epg
+	template, err := s.loadTemplate(req.ProviderName)
+	if err != nil {
+		return GenerateResult{}, err
+	}
+	providerJS := generateProviderJS(template)
+	modelsJSON := generateModelsJSON(template)
+	metadataJSON := generateMetadataJSON(template)
+	snippets, snippetFiles := generateSnippets(template, s.recordsForTemplate(template))
+	snippetsJSON, err := json.MarshalIndent(snippets, "", "  ")
+	if err != nil {
+		return GenerateResult{}, err
+	}
+	result := GenerateResult{
+		ProviderName: req.ProviderName,
+		Files:        map[string]string{},
+		ProviderJS:   providerJS,
+		ModelsJSON:   modelsJSON,
+		MetadataJSON: metadataJSON,
+		SnippetsJSON: string(snippetsJSON) + "\n",
+	}
 	if req.Preview {
 		return result, nil
 	}
-	scriptDir := filepath.Join(filepath.Dir(s.cfg.OutputDir), "generated")
-	if err := os.MkdirAll(scriptDir, 0700); err != nil {
+	providerDir := filepath.Join(filepath.Dir(s.cfg.OutputDir), "providers", req.ProviderName)
+	snippetDir := filepath.Join(providerDir, "snippets")
+	if err := os.MkdirAll(snippetDir, 0700); err != nil {
 		return GenerateResult{}, err
 	}
-	channelsPath := filepath.Join(scriptDir, "getChannelsList-"+req.ProviderName+".sh")
-	epgPath := filepath.Join(scriptDir, "getPlaybillsByChannelId-"+req.ProviderName+".sh")
-	if err := os.WriteFile(channelsPath, []byte(channels), 0700); err != nil {
+	files := map[string]string{
+		"provider": filepath.Join(providerDir, "provider.js"),
+		"models":   filepath.Join(providerDir, "models.json"),
+		"metadata": filepath.Join(providerDir, "metadata.json"),
+		"snippets": filepath.Join(providerDir, "snippets.json"),
+	}
+	if err := os.WriteFile(files["provider"], []byte(providerJS), 0600); err != nil {
 		return GenerateResult{}, err
 	}
-	if err := os.WriteFile(epgPath, []byte(epg), 0700); err != nil {
+	if err := os.WriteFile(files["models"], []byte(modelsJSON), 0600); err != nil {
 		return GenerateResult{}, err
 	}
-	result.Files["channels"] = channelsPath
-	result.Files["epg"] = epgPath
+	if err := os.WriteFile(files["metadata"], []byte(metadataJSON), 0600); err != nil {
+		return GenerateResult{}, err
+	}
+	if err := os.WriteFile(files["snippets"], snippetsJSON, 0600); err != nil {
+		return GenerateResult{}, err
+	}
+	for name, source := range snippetFiles {
+		path := filepath.Join(providerDir, name)
+		if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+			return GenerateResult{}, err
+		}
+		files[name] = path
+	}
+	result.Files = files
 	return result, nil
 }
 

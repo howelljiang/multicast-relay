@@ -8,6 +8,8 @@ const statusEl = document.getElementById('status');
 const streamInfo = document.getElementById('stream-info');
 const urlInput = document.getElementById('url-input');
 const statsEl = document.getElementById('stats');
+const mediaInfoButton = document.getElementById('btn-media-info');
+const mediaInfoPanel = document.getElementById('media-info-panel');
 const categoryFilter = document.getElementById('category-filter');
 const channelSearch = document.getElementById('channel-search');
 const playbackMode = document.getElementById('playback-mode');
@@ -18,6 +20,7 @@ const epgList = document.getElementById('epg-list');
 let currentStream = null;
 let currentChannelKey = '';
 let channels = [];
+let ffmpegProfiles = [];
 let epgSelectedDate = formatDate(new Date());
 let epgGuideCache = {};
 let epgLoadingDate = '';
@@ -37,6 +40,10 @@ let isReconnecting = false;
 let firstFrameSeen = false;
 let lastResumeAttemptAt = 0;
 let mseErrorTimer = null;
+let mediaInfoVisible = false;
+let playbackFrameSamples = [];
+let lastDecodedFrames = 0;
+let lastFrameSampleAt = 0;
 const startupGraceMS = 20000;
 const playbackStallMS = 18000;
 const stallConfirmMS = 12000;
@@ -230,6 +237,9 @@ function renderEPGPrograms(channel, guide, date) {
       title: program.title || '-',
       start: program.start,
       stop: program.stop,
+      startCompact: program.startCompact || '',
+      stopCompact: program.stopCompact || '',
+      canReplay: !!program.canReplay,
       startTime: programTime(day, program.start),
       stopTime: programTime(day, program.stop)
     };
@@ -262,8 +272,60 @@ function renderEPGPrograms(channel, guide, date) {
     title.className = 'epg-program-title';
     title.textContent = program.title;
     item.appendChild(title);
+
+    if (program.canReplay && channel.id && program.startCompact && program.stopCompact) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '回放';
+      btn.style.cssText = 'margin-left:auto;padding:2px 8px;font-size:12px;cursor:pointer;border:1px solid #37c;background:#37c;color:#fff;border-radius:4px;';
+      btn.addEventListener('click', function() {
+        const replayURL = '/replay/' + encodeURIComponent(channel.id) + '/index.m3u8?start=' + encodeURIComponent(program.startCompact) + '&end=' + encodeURIComponent(program.stopCompact);
+        playReplayURL(replayURL, (channel.name || channel.id) + ' - ' + program.title);
+      });
+      item.appendChild(btn);
+    }
     epgList.appendChild(item);
   });
+}
+
+function playReplayURL(url, label) {
+  stop();
+  const serial = playSerial;
+  currentStream = null;
+  lastPlaybackTime = 0;
+  lastPlaybackProgressAt = Date.now();
+  lastConnectAt = Date.now();
+  firstFrameSeen = false;
+  streamInfo.textContent = 'REPLAY ' + (label || url);
+  statusEl.textContent = 'Loading replay...';
+  loading.style.display = 'block';
+  urlInput.value = url;
+
+  if (nativeHlsSupported()) {
+    video.src = url;
+    video.play().catch(function() {});
+    startStatsTimer();
+    return;
+  }
+  if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+    const hls = new Hls({ enableWorker: true, lowLatencyMode: false });
+    hlsPlayer = hls;
+    hls.on(Hls.Events.MANIFEST_PARSED, function() {
+      if (serial !== playSerial) return;
+      video.play().catch(function() {});
+    });
+    hls.on(Hls.Events.ERROR, function(event, data) {
+      if (serial !== playSerial) return;
+      if (data && data.fatal) {
+        statusEl.textContent = 'Replay error: ' + (data.details || data.type);
+      }
+    });
+    hls.loadSource(url);
+    hls.attachMedia(video);
+    startStatsTimer();
+    return;
+  }
+  statusEl.textContent = 'HLS replay unsupported in this browser; copy URL to VLC: ' + window.location.origin + url;
 }
 
 function loadEPG() {
@@ -329,6 +391,18 @@ function updateCategoryFilter() {
   categoryFilter.value = seen[previous] ? previous : '';
 }
 
+function channelCodecSummary(channel) {
+  if (!channel) return '';
+  const codec = channel.codec || {};
+  const videoCodec = codec.videoCodec || (codec.hasVideo ? 'video' : '');
+  const audioCodec = codec.audioCodec || (codec.hasAudio ? 'audio' : '');
+  if (videoCodec || audioCodec) return [videoCodec, audioCodec].filter(Boolean).join(' / ');
+  if (channel.scanStatus === 'pending') return 'scanning codec...';
+  if (channel.scanStatus === 'timeout') return 'codec scan timeout';
+  if (channel.scanStatus === 'error') return 'codec scan error';
+  return 'codec unknown';
+}
+
 function renderChannelList() {
   const list = document.getElementById('channel-list');
   list.textContent = '';
@@ -356,7 +430,18 @@ function renderChannelList() {
     }
 
     const text = document.createElement('span');
-    text.textContent = ch.name || ch.id || item.dataset.streamKey;
+    text.className = 'channel-text';
+
+    const name = document.createElement('span');
+    name.className = 'channel-name';
+    name.textContent = ch.name || ch.id || item.dataset.streamKey;
+    text.appendChild(name);
+
+    const codec = document.createElement('span');
+    codec.className = 'channel-codec';
+    codec.textContent = channelCodecSummary(ch);
+    text.appendChild(codec);
+
     item.appendChild(text);
 
     item.addEventListener('click', function() {
@@ -388,16 +473,96 @@ function loadChannels() {
     });
 }
 
+function loadProfiles() {
+  return fetch('/api/ffmpeg/profiles')
+    .then(function(res) {
+      if (!res.ok) throw new Error('load profiles failed');
+      return res.json();
+    })
+    .then(function(profiles) {
+      ffmpegProfiles = profiles || [];
+      renderProfileModes();
+    })
+    .catch(function(err) {
+      console.warn(err);
+      ffmpegProfiles = [];
+      renderProfileModes();
+    });
+}
+
+function renderProfileModes() {
+  if (!playbackMode) return;
+  const existing = {};
+  Array.prototype.forEach.call(playbackMode.options, function(option) {
+    existing[option.value] = true;
+  });
+  ffmpegProfiles.forEach(function(profile) {
+    if (!profile || !profile.name || existing['profile:' + profile.name]) return;
+    const option = new Option(profile.label || profile.name, 'profile:' + profile.name);
+    option.title = profile.description || '';
+    playbackMode.appendChild(option);
+    existing[option.value] = true;
+  });
+}
+
 function directTSURL(stream) {
   return window.location.origin + '/ts/' + stream.proto + '/' + stream.addr + ':' + stream.port;
 }
 
 function hlsURL(stream) {
-  return window.location.origin + '/hls-compat/' + stream.proto + '/' + stream.addr + ':' + stream.port + '/index.m3u8';
+  return profileURL(stream, 'hls-h264-1080p-mpegts');
 }
 
 function fmp4URL(stream) {
-  return window.location.origin + '/hls-fmp4/' + stream.proto + '/' + stream.addr + ':' + stream.port + '/index.m3u8';
+  return profileURL(stream, 'hls-remux-fmp4');
+}
+
+function profileURL(stream, name) {
+  return window.location.origin + '/' + encodeURIComponent(name) + '/' + stream.proto + '/' + stream.addr + ':' + stream.port + '/index.m3u8';
+}
+
+function hasProfile(name) {
+  return ffmpegProfiles.some(function(profile) {
+    return profile && profile.enabled !== false && profile.name === name;
+  });
+}
+
+function firstAvailableProfile(names) {
+  for (let i = 0; i < names.length; i++) {
+    if (hasProfile(names[i])) return names[i];
+  }
+  return '';
+}
+
+function mediaSourceTypeSupported(type) {
+  return typeof MediaSource !== 'undefined' && typeof MediaSource.isTypeSupported === 'function' && MediaSource.isTypeSupported(type);
+}
+
+function supportsH264AAC() {
+  return !!(video.canPlayType('video/mp4; codecs="avc1.640028, mp4a.40.2"') || mediaSourceTypeSupported('video/mp4; codecs="avc1.640028, mp4a.40.2"'));
+}
+
+function supportsHEVC() {
+  return !!(video.canPlayType('video/mp4; codecs="hev1.1.6.L120.90, mp4a.40.2"') || video.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90, mp4a.40.2"') || mediaSourceTypeSupported('video/mp4; codecs="hev1.1.6.L120.90, mp4a.40.2"') || mediaSourceTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90, mp4a.40.2"'));
+}
+
+function autoProfileName() {
+  const channel = currentChannel();
+  const codec = (channel && channel.codec) || {};
+  const recommended = (channel && channel.recommendedProfile) || '';
+  const compatProfile = firstAvailableProfile(['hls-h264-1080p-mpegts']);
+
+  if (recommended === 'hls-hevc-4k-fmp4' && !supportsHEVC()) return compatProfile;
+  if (recommended && hasProfile(recommended)) return recommended;
+
+  if (codec.videoCodec === 'h264' && codec.audioCodec === 'aac') {
+    return firstAvailableProfile(['hls-h264-1080p-mpegts']);
+  }
+  if (codec.videoCodec === 'hevc') {
+    if (supportsHEVC()) return firstAvailableProfile(['hls-hevc-4k-fmp4', 'hls-remux-fmp4', 'hls-h264-1080p-mpegts']);
+    return compatProfile;
+  }
+  return compatProfile;
 }
 
 function remuxURL(stream) {
@@ -417,6 +582,7 @@ function selectedPlaybackMode() {
 }
 
 function playbackURL(stream) {
+  if (activePlaybackMode.indexOf('profile:') === 0) return profileURL(stream, activePlaybackMode.slice(8));
   if (activePlaybackMode === 'hls') return hlsURL(stream);
   if (activePlaybackMode === 'fmp4') return fmp4URL(stream);
   if (activePlaybackMode === 'remux') return remuxURL(stream);
@@ -425,6 +591,11 @@ function playbackURL(stream) {
 }
 
 function playbackLabel() {
+  if (activePlaybackMode.indexOf('profile:') === 0) {
+    const name = activePlaybackMode.slice(8);
+    const profile = ffmpegProfiles.find(function(item) { return item.name === name; });
+    return (profile && (profile.label || profile.name)) || name;
+  }
   if (activePlaybackMode === 'hls') return 'compatible HLS';
   if (activePlaybackMode === 'fmp4') return 'fMP4 HLS';
   if (activePlaybackMode === 'remux') return 'remuxed MPEG-TS';
@@ -432,14 +603,122 @@ function playbackLabel() {
   return 'direct MPEG-TS';
 }
 
+function activeProfile() {
+  if (activePlaybackMode.indexOf('profile:') !== 0) return null;
+  const name = activePlaybackMode.slice(8);
+  for (let i = 0; i < ffmpegProfiles.length; i++) {
+    if (ffmpegProfiles[i].name === name) return ffmpegProfiles[i];
+  }
+  return { name: name };
+}
+
+function inferredMediaFormat() {
+  const profile = activeProfile();
+  const name = profile && profile.name || activePlaybackMode;
+  if (name.indexOf('av1') >= 0) return 'AV1 / AAC';
+  if (name.indexOf('hevc') >= 0 || name.indexOf('h265') >= 0) return 'HEVC / AAC';
+  if (name.indexOf('h264') >= 0 || name === 'hls' || name === 'transcode') return 'H.264 / AAC';
+  if (name.indexOf('remux') >= 0 || name === 'fmp4' || name === 'remux') return 'Source codec / remux';
+  if (name === 'direct') return 'Source MPEG-TS';
+  return 'Unknown';
+}
+
+function hlsLevelInfo() {
+  if (!hlsPlayer || !hlsPlayer.levels || hlsPlayer.currentLevel < 0) return null;
+  return hlsPlayer.levels[hlsPlayer.currentLevel] || null;
+}
+
+function sampleFrameRate() {
+  if (!video || typeof video.getVideoPlaybackQuality !== 'function') return;
+  const quality = video.getVideoPlaybackQuality();
+  const now = performance.now();
+  const decoded = quality.totalVideoFrames || 0;
+  if (lastFrameSampleAt && now > lastFrameSampleAt && decoded >= lastDecodedFrames) {
+    const fps = (decoded - lastDecodedFrames) * 1000 / (now - lastFrameSampleAt);
+    if (Number.isFinite(fps) && fps >= 0) {
+      playbackFrameSamples.push(fps);
+      if (playbackFrameSamples.length > 6) playbackFrameSamples.shift();
+    }
+  }
+  lastFrameSampleAt = now;
+  lastDecodedFrames = decoded;
+}
+
+function averageFrameRate() {
+  if (!playbackFrameSamples.length) return '';
+  const sum = playbackFrameSamples.reduce(function(total, value) { return total + value; }, 0);
+  return (sum / playbackFrameSamples.length).toFixed(1) + ' fps';
+}
+
+function mediaInfoRows() {
+  const quality = video && typeof video.getVideoPlaybackQuality === 'function' ? video.getVideoPlaybackQuality() : null;
+  const level = hlsLevelInfo();
+  const profile = activeProfile();
+  return [
+    ['Mode', playbackLabel()],
+    ['Profile', profile && profile.name || activePlaybackMode],
+    ['Format', inferredMediaFormat()],
+    ['Resolution', video.videoWidth && video.videoHeight ? video.videoWidth + 'x' + video.videoHeight : 'no frame'],
+    ['Frame rate', averageFrameRate() || (level && level.attrs && level.attrs['FRAME-RATE'] ? level.attrs['FRAME-RATE'] + ' fps' : 'unknown')],
+    ['Current time', video.currentTime.toFixed(1) + 's'],
+    ['Ready state', String(video.readyState)],
+    ['Network state', String(video.networkState)],
+    ['Decoded frames', quality ? String(quality.totalVideoFrames || 0) : 'unavailable'],
+    ['Dropped frames', quality ? String(quality.droppedVideoFrames || 0) : 'unavailable'],
+    ['HLS level', level ? [level.width && level.height ? level.width + 'x' + level.height : '', level.codecSet || '', level.bitrate ? Math.round(level.bitrate / 1000) + ' kbps' : ''].filter(Boolean).join(' / ') : 'n/a'],
+    ['URL', currentStream ? playbackURL(currentStream) : 'none']
+  ];
+}
+
+function updateMediaInfo() {
+  if (!mediaInfoPanel || !mediaInfoVisible) return;
+  const rows = mediaInfoRows();
+  mediaInfoPanel.textContent = '';
+  const title = document.createElement('div');
+  title.className = 'media-info-title';
+  title.textContent = 'Media Info';
+  mediaInfoPanel.appendChild(title);
+  rows.forEach(function(row) {
+    const item = document.createElement('div');
+    item.className = 'media-info-row';
+    const key = document.createElement('span');
+    key.className = 'media-info-key';
+    key.textContent = row[0];
+    const value = document.createElement('span');
+    value.className = 'media-info-value';
+    value.textContent = row[1];
+    item.appendChild(key);
+    item.appendChild(value);
+    mediaInfoPanel.appendChild(item);
+  });
+}
+
+function setMediaInfoVisible(visible) {
+  mediaInfoVisible = visible;
+  if (!mediaInfoPanel || !mediaInfoButton) return;
+  mediaInfoPanel.hidden = !visible;
+  mediaInfoButton.classList.toggle('active', visible);
+  mediaInfoButton.setAttribute('aria-expanded', visible ? 'true' : 'false');
+  updateMediaInfo();
+}
+
+function resetFrameRateSamples() {
+  playbackFrameSamples = [];
+  lastDecodedFrames = 0;
+  lastFrameSampleAt = 0;
+}
+
 function initialPlaybackMode() {
   const mode = selectedPlaybackMode();
-  if (mode === 'direct' || mode === 'remux' || mode === 'transcode' || mode === 'fmp4') return mode;
+  if (mode.indexOf('profile:') === 0) return mode;
+  if (mode === 'direct' || mode === 'remux' || mode === 'transcode' || mode === 'fmp4' || mode === 'hls') return mode;
+  const profile = autoProfileName();
+  if (profile) return profile === 'hls' ? 'hls' : 'profile:' + profile;
   return 'hls';
 }
 
 function usesHLS() {
-  return activePlaybackMode === 'hls' || activePlaybackMode === 'fmp4';
+  return activePlaybackMode === 'hls' || activePlaybackMode === 'fmp4' || activePlaybackMode.indexOf('profile:') === 0;
 }
 
 function clearStallTimer() {
@@ -568,6 +847,7 @@ function reconnect(stream, reason, nextMode) {
 
 function stop() {
   playSerial++;
+  resetFrameRateSamples();
   if (retryTimer) {
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -772,9 +1052,11 @@ function onPlaying() {
 function updateStats() {
   if (!video) return;
   markPlaybackProgress();
+  sampleFrameRate();
   const size = video.videoWidth && video.videoHeight ? video.videoWidth + 'x' + video.videoHeight : 'no frame';
   const msSinceProgress = msSincePlaybackProgress();
   statsEl.textContent = size + ' / ' + video.currentTime.toFixed(1) + 's / idle ' + Math.round(msSinceProgress / 1000) + 's';
+  updateMediaInfo();
   if (video.videoWidth > 0 && video.videoHeight > 0 && video.currentTime > 0) {
     firstFrameSeen = true;
     loading.style.display = 'none';
@@ -848,8 +1130,21 @@ channelSearch.addEventListener('input', renderChannelList);
     });
   }
 
+if (mediaInfoButton) {
+  mediaInfoButton.addEventListener('click', function() {
+    setMediaInfoVisible(!mediaInfoVisible);
+  });
+}
+
 (function() {
+  loadProfiles();
   loadChannels();
+  const params = new URLSearchParams(window.location.search);
+  const replayParam = params.get('replay');
+  if (replayParam) {
+    playReplayURL(replayParam, params.get('title') || 'Replay');
+    return;
+  }
   const pageChannelID = getChannelIDFromPageURL();
   if (!pageChannelID) {
     const autoStream = getStreamFromPageURL();

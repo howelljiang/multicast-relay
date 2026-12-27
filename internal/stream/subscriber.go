@@ -13,9 +13,9 @@ type SubStats struct {
 
 // Subscriber represents a single client watching a stream.
 type Subscriber struct {
-	ID    string
-	ch    chan []byte
-	ctx   struct {
+	ID  string
+	ch  chan []byte
+	ctx struct {
 		done chan struct{}
 	}
 	Stats  SubStats

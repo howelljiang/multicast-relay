@@ -3,48 +3,52 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
-<title>IPTV Player</title>
+<title>IPTV 直播与回放播放器</title>
 <link rel="stylesheet" href="/player.css">
 </head>
 <body>
 <div id="app">
   <aside id="sidebar">
-    <div class="logo">IPTV Player</div>
-    <div id="player-version">Player version: 2026-05-20-standalone-10</div>
+    <div class="logo">IPTV 播放器</div>
+    <div id="player-version">版本：2.0.0</div>
     <div id="channel-controls">
-      <input type="text" id="url-input" placeholder="udp://239.1.1.1:5000" autocomplete="off">
-      <button id="btn-play-url">Play</button>
+      <input type="text" id="url-input" placeholder="rtp://239.x.x.x:9000" autocomplete="off">
+      <button id="btn-play-url">播放</button>
     </div>
     <div id="playback-controls">
-      <label for="playback-mode">Mode</label>
+      <label for="playback-mode">模式</label>
       <select id="playback-mode">
-        <option value="auto">Auto</option>
-        <option value="hls">Best Compatibility</option>
-        <option value="fmp4">fMP4 HLS</option>
-        <option value="direct">Low Latency</option>
-        <option value="remux">Remux</option>
-        <option value="transcode">Transcode</option>
+        <option value="auto">自动选择</option>
+        <option value="hls">最佳兼容（HLS）</option>
+        <option value="fmp4">4K 原画 fMP4 HLS</option>
+        <option value="direct">组播直出（TS）</option>
+        <option value="remux">重封装（Remux）</option>
+        <option value="transcode">硬件转码（VAAPI）</option>
       </select>
     </div>
     <div id="channel-filters">
       <select id="category-filter"></select>
-      <input type="search" id="channel-search" placeholder="Search channel" autocomplete="off">
+      <input type="search" id="channel-search" placeholder="搜索频道…" autocomplete="off">
     </div>
     <ul id="channel-list"></ul>
   </aside>
   <main id="player-area">
     <div id="video-container">
       <video id="video" autoplay playsinline controls></video>
-      <div id="loading" style="display:none">Connecting...</div>
+      <div id="loading" style="display:none">正在连接直播流…</div>
       <div id="stream-info"></div>
+      <div id="media-info-panel" hidden></div>
     </div>
     <div id="controls">
-      <span id="status">Waiting for stream...</span>
-      <span id="stats"></span>
+      <span id="status">等待选择频道…</span>
+      <div id="control-actions">
+        <span id="stats"></span>
+        <button id="btn-media-info" type="button" aria-expanded="false">媒体信息</button>
+      </div>
     </div>
     <div id="epg-panel">
       <div id="epg-header">
-        <div id="epg-title">Program Guide</div>
+        <div id="epg-title">节目单（支持 7 天回放）</div>
         <div id="epg-days"></div>
       </div>
       <div id="epg-list"></div>
